@@ -1,0 +1,32 @@
+# Dependências
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Variáveis de ambiente e segredos locais
+.env
+.env*.local
+documentação/senha supabase.txt
+
+# Chaves, certificados e builds nativos
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+
+# Logs e debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+pnpm-debug.log*
+*.tsbuildinfo
+
+# Sistema operacional e editores
+.DS_Store
+Thumbs.db
