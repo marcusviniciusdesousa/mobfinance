@@ -10,6 +10,8 @@ expo-env.d.ts
 # Variáveis de ambiente e segredos locais
 .env
 .env*.local
+documentacao/*.txt
+documentacao/*.csv
 documentação/senha supabase.txt
 
 # Chaves, certificados e builds nativos
