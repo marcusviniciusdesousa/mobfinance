@@ -1,4 +1,6 @@
-# Dependências
+# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# dependencies
 node_modules/
 
 # Expo
@@ -7,28 +9,36 @@ dist/
 web-build/
 expo-env.d.ts
 
-# Variáveis de ambiente e segredos locais
-.env
-.env*.local
-documentacao/*.txt
-documentacao/*.csv
-documentação/senha supabase.txt
-
-# Chaves, certificados e builds nativos
+# Native
+.kotlin/
+*.orig.*
 *.jks
 *.p8
 *.p12
 *.key
 *.mobileprovision
-*.orig.*
 
-# Logs e debug
+# Metro
+.metro-health-check*
+
+# debug
 npm-debug.*
 yarn-debug.*
 yarn-error.*
-pnpm-debug.log*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env*.local
+
+# typescript
 *.tsbuildinfo
 
-# Sistema operacional e editores
-.DS_Store
-Thumbs.db
+# generated native folders
+/ios
+/android
+.env 
+documentacao/ 
+documenta��o/

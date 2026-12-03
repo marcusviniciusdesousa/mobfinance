@@ -1,0 +1,46 @@
+{
+  "expo": {
+    "name": "MobFinance",
+    "slug": "mobfinance",
+    "scheme": "mobfinance",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#5E35B1"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.mobfinance.app"
+    },
+    "android": {
+      "package": "com.mobfinance.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#5E35B1",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "bundler": "metro",
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-sqlite",
+      "expo-secure-store",
+      "expo-router",
+      "expo-status-bar",
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Desbloquear o MobFinance"
+        }
+      ]
+    ]
+  }
+}
