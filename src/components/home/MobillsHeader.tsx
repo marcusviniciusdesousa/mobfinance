@@ -1,14 +1,13 @@
 import React from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View, useWindowDimensions } from 'react-native';
 import Animated, { FadeIn } from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   ChevronLeft,
   ChevronRight,
-  Cloud,
-  CloudOff,
   Eye,
   EyeOff,
-  RefreshCw,
+  Settings,
 } from 'lucide-react-native';
 
 interface MobillsHeaderProps {
@@ -19,11 +18,13 @@ interface MobillsHeaderProps {
   isSyncing: boolean;
   pendingCount: number;
   hasSyncError: boolean;
+  showBalanceToggle?: boolean;
+  topPadding?: number;
   onPressAvatar: () => void;
   onPrevMonth: () => void;
   onNextMonth: () => void;
   onToggleHideBalances: () => void;
-  onPressSyncIcon: () => void;
+  onPressSettingsIcon: () => void;
 }
 
 export function MobillsHeader({
@@ -34,19 +35,35 @@ export function MobillsHeader({
   isSyncing,
   pendingCount,
   hasSyncError,
+  showBalanceToggle = true,
+  topPadding,
   onPressAvatar,
   onPrevMonth,
   onNextMonth,
   onToggleHideBalances,
-  onPressSyncIcon,
+  onPressSettingsIcon,
 }: MobillsHeaderProps) {
+  const { width } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const monthTextWidth = Math.max(100, Math.min(132, width - 220));
+  const resolvedTopPadding = topPadding ?? Math.max(insets.top, 24) + 12;
+  const statusDotColor = hasSyncError
+    ? '#FCA5A5'
+    : !isOnline || pendingCount > 0 || isSyncing
+      ? '#FDE68A'
+      : null;
+
   return (
-    <View className="flex-row items-center justify-between px-5 pb-4 pt-2">
-      {/* Avatar circular com iniciais -> abre Perfil & Configurações */}
+    <View
+      className="flex-row items-center justify-between px-5 pb-4"
+      style={{ paddingTop: resolvedTopPadding }}
+    >
+      {/* Avatar circular com iniciais -> abre Perfil */}
       <Pressable
         onPress={onPressAvatar}
-        className="h-10 w-10 items-center justify-center rounded-full border border-white/30 bg-white/20 active:opacity-80"
-        accessibilityLabel="Abrir perfil e configurações"
+        className="h-11 w-11 items-center justify-center rounded-full border border-white/30 bg-white/20 active:opacity-80"
+        accessibilityRole="button"
+        accessibilityLabel="Abrir perfil"
       >
         <Text className="text-sm font-bold text-white">{initials}</Text>
       </Pressable>
@@ -56,7 +73,9 @@ export function MobillsHeader({
         <Pressable
           onPress={onPrevMonth}
           hitSlop={10}
-          className="h-8 w-8 items-center justify-center rounded-full bg-white/10 active:opacity-70"
+          className="h-9 w-9 items-center justify-center rounded-full bg-white/10 active:opacity-70"
+          accessibilityRole="button"
+          accessibilityLabel="Mês anterior"
         >
           <ChevronLeft size={18} color="#FFFFFF" />
         </Pressable>
@@ -64,7 +83,8 @@ export function MobillsHeader({
         <Animated.Text
           key={monthLabel}
           entering={FadeIn.duration(180)}
-          className="min-w-[132px] text-center text-base font-bold capitalize text-white"
+          className="text-center text-base font-bold capitalize text-white"
+          style={{ width: monthTextWidth }}
         >
           {monthLabel}
         </Animated.Text>
@@ -72,45 +92,47 @@ export function MobillsHeader({
         <Pressable
           onPress={onNextMonth}
           hitSlop={10}
-          className="h-8 w-8 items-center justify-center rounded-full bg-white/10 active:opacity-70"
+          className="h-9 w-9 items-center justify-center rounded-full bg-white/10 active:opacity-70"
+          accessibilityRole="button"
+          accessibilityLabel="Próximo mês"
         >
           <ChevronRight size={18} color="#FFFFFF" />
         </Pressable>
       </View>
 
-      {/* Ações à direita: Olho de privacidade + Indicador discreto de sincronização */}
+      {/* Ações à direita: Engrenagem de Configurações + Olho de privacidade */}
       <View className="flex-row items-center gap-2">
         <Pressable
-          onPress={onPressSyncIcon}
+          onPress={onPressSettingsIcon}
           hitSlop={8}
-          className="relative h-9 w-9 items-center justify-center rounded-full bg-white/10 active:opacity-75"
-          accessibilityLabel="Status de sincronização"
+          className="relative h-11 w-11 items-center justify-center rounded-full bg-white/10 active:opacity-75"
+          accessibilityRole="button"
+          accessibilityLabel="Abrir configurações"
         >
-          {isSyncing ? (
-            <RefreshCw size={17} color="#FFFFFF" />
-          ) : !isOnline ? (
-            <CloudOff size={17} color="#FDE68A" />
-          ) : (
-            <Cloud size={17} color={hasSyncError ? '#FCA5A5' : '#FFFFFF'} />
-          )}
+          <Settings size={18} color="#FFFFFF" />
 
-          {pendingCount > 0 ? (
-            <View className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-300" />
+          {statusDotColor ? (
+            <View
+              className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full"
+              style={{ backgroundColor: statusDotColor }}
+            />
           ) : null}
         </Pressable>
 
-        <Pressable
-          onPress={onToggleHideBalances}
-          hitSlop={8}
-          className="h-9 w-9 items-center justify-center rounded-full bg-white/10 active:opacity-75"
-          accessibilityLabel={hideBalances ? 'Exibir saldos' : 'Ocultar saldos'}
-        >
-          {hideBalances ? (
-            <EyeOff size={18} color="#FFFFFF" />
-          ) : (
-            <Eye size={18} color="#FFFFFF" />
-          )}
-        </Pressable>
+        {showBalanceToggle ? (
+          <Pressable
+            onPress={onToggleHideBalances}
+            hitSlop={8}
+            className="h-9 w-9 items-center justify-center rounded-full bg-white/10 active:opacity-75"
+            accessibilityLabel={hideBalances ? 'Exibir saldos' : 'Ocultar saldos'}
+          >
+            {hideBalances ? (
+              <EyeOff size={18} color="#FFFFFF" />
+            ) : (
+              <Eye size={18} color="#FFFFFF" />
+            )}
+          </Pressable>
+        ) : null}
       </View>
     </View>
   );

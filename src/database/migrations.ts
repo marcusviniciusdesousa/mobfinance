@@ -1,6 +1,6 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 
-const CURRENT_SCHEMA_VERSION = 2;
+const CURRENT_SCHEMA_VERSION = 5;
 
 const DEFAULT_HOME_CARDS_JSON = JSON.stringify([
   { id: 'balance_summary', visible: true, order: 0 },
@@ -206,6 +206,39 @@ export function runMigrations(db: SQLiteDatabase): void {
         `UPDATE profiles SET home_cards_config = ? WHERE home_cards_config IS NULL OR TRIM(home_cards_config) = '' OR home_cards_config = 'null'`,
         [DEFAULT_HOME_CARDS_JSON]
       );
+    }
+
+    if (currentVersion < 3) {
+      db.execSync('ALTER TABLE credit_card_invoices ADD COLUMN paid_account_id TEXT;');
+    }
+
+    if (currentVersion < 4) {
+      db.execSync(`
+        CREATE TABLE IF NOT EXISTS transaction_metadata (
+          transaction_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          reminder_at TEXT,
+          attachment_uri TEXT,
+          attachment_name TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (transaction_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_transaction_metadata_user
+          ON transaction_metadata(user_id, transaction_id);
+      `);
+    }
+
+    if (currentVersion < 5) {
+      db.execSync(`
+        CREATE TABLE IF NOT EXISTS planning_spending_goal_settings (
+          user_id TEXT PRIMARY KEY NOT NULL,
+          frequency TEXT NOT NULL DEFAULT 'weekly'
+            CHECK (frequency IN ('weekly', 'daily')),
+          target_category_id TEXT,
+          updated_at TEXT NOT NULL
+        );
+      `);
     }
 
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);

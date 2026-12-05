@@ -34,17 +34,72 @@ export type SyncableTableName =
   | 'monthly_budgets'
   | 'goals';
 
+export type HomeCardId =
+  | 'accounts'
+  | 'credit_cards'
+  | 'monthly_balance'
+  | 'category_expenses'
+  | 'monthly_planning'
+  | 'goals'
+  | 'recent_transactions'
+  | 'pending_bills'
+  | 'credit_limit_overview'
+  | 'daily_average'
+  | 'spending_goal';
+
+export type HomeCardViewMode =
+  | 'detailed'
+  | 'compact'
+  | 'floating'
+  | 'carousel'
+  | 'consolidated'
+  | 'summary'
+  | 'grid'
+  | 'top3'
+  | 'savings';
+
+export const HOME_CARD_VIEW_MODES: Record<HomeCardId, HomeCardViewMode[]> = {
+  accounts: ['detailed', 'carousel', 'consolidated'],
+  credit_cards: ['detailed', 'carousel', 'summary'],
+  monthly_balance: ['detailed', 'savings'],
+  category_expenses: ['detailed', 'grid', 'top3'],
+  monthly_planning: ['detailed', 'floating', 'consolidated'],
+  goals: ['detailed', 'carousel'],
+  recent_transactions: ['detailed', 'compact'],
+  pending_bills: ['detailed', 'compact'],
+  credit_limit_overview: ['detailed', 'compact'],
+  daily_average: ['detailed', 'compact'],
+  spending_goal: ['detailed', 'compact'],
+};
+
 export interface HomeCardConfig {
-  id: string;
+  id: HomeCardId;
   visible: boolean;
   order: number;
+  viewMode?: HomeCardViewMode;
+}
+
+export type SpendingGoalFrequency = 'weekly' | 'daily';
+
+export interface PlanningSpendingGoal {
+  user_id: string;
+  frequency: SpendingGoalFrequency;
+  target_category_id: string | null;
+  updated_at: string;
 }
 
 export const DEFAULT_HOME_CARDS_CONFIG: HomeCardConfig[] = [
-  { id: 'balance_summary', visible: true, order: 0 },
-  { id: 'accounts_list', visible: true, order: 1 },
-  { id: 'monthly_flow', visible: true, order: 2 },
-  { id: 'recent_transactions', visible: true, order: 3 },
+  { id: 'accounts', visible: true, order: 0, viewMode: 'detailed' },
+  { id: 'credit_cards', visible: true, order: 1, viewMode: 'detailed' },
+  { id: 'monthly_balance', visible: true, order: 2, viewMode: 'detailed' },
+  { id: 'category_expenses', visible: true, order: 3, viewMode: 'detailed' },
+  { id: 'monthly_planning', visible: true, order: 4, viewMode: 'detailed' },
+  { id: 'goals', visible: true, order: 5, viewMode: 'detailed' },
+  { id: 'recent_transactions', visible: true, order: 6, viewMode: 'detailed' },
+  { id: 'pending_bills', visible: true, order: 7, viewMode: 'detailed' },
+  { id: 'credit_limit_overview', visible: true, order: 8, viewMode: 'detailed' },
+  { id: 'daily_average', visible: true, order: 9, viewMode: 'detailed' },
+  { id: 'spending_goal', visible: true, order: 10, viewMode: 'detailed' },
 ];
 
 export interface Profile {
@@ -124,6 +179,7 @@ export interface CreditCardInvoice {
   paid_amount: number;
   status: InvoiceStatus;
   paid_at: string | null;
+  paid_account_id: string | null;
   sync_status: SyncStatus;
   updated_at: string;
 }
@@ -177,6 +233,8 @@ export interface MonthlyBudget {
   sync_status: SyncStatus;
   updated_at: string;
 }
+
+export type Budget = MonthlyBudget;
 
 export interface Goal {
   id: string;

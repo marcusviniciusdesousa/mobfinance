@@ -10,15 +10,7 @@ import {
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import {
-  ArrowLeft,
-  ChevronRight,
-  LogOut,
-  Mail,
-  Save,
-  Settings,
-  User,
-} from 'lucide-react-native';
+import { ArrowLeft, LogOut, Mail, Save, Trash2, User } from 'lucide-react-native';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 
@@ -35,7 +27,7 @@ function getInitials(fullName: string | null | undefined, email: string | null |
 }
 
 export default function ProfileScreen() {
-  const { user, profile, updateProfileName, signOut } = useAuth();
+  const { user, profile, updateProfileName, signOut, deleteAccount } = useAuth();
   const { colors } = useAppTheme();
   const router = useRouter();
 
@@ -83,6 +75,38 @@ export default function ProfileScreen() {
     );
   }
 
+  function handleConfirmDeleteAccount() {
+    Alert.alert(
+      'Excluir conta permanentemente?',
+      'Todos os dados locais e na nuvem desta conta serão removidos permanentemente em efeito cascata. Esta ação não poderá ser desfeita.',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Continuar',
+          style: 'destructive',
+          onPress: () => {
+            Alert.alert(
+              'Confirmação final',
+              'Confirmar a exclusão total da conta e de todos os registros financeiros?',
+              [
+                { text: 'Cancelar', style: 'cancel' },
+                {
+                  text: 'Excluir permanentemente',
+                  style: 'destructive',
+                  onPress: () => {
+                    void deleteAccount().then(({ error }) => {
+                      if (error) Alert.alert('Não foi possível excluir a conta', error);
+                    });
+                  },
+                },
+              ]
+            );
+          },
+        },
+      ]
+    );
+  }
+
   return (
     <SafeAreaView className="flex-1 bg-background-light dark:bg-background-dark">
       {/* Barra superior */}
@@ -120,7 +144,7 @@ export default function ProfileScreen() {
 
         {/* Edição de Nome e Visualização de E-mail */}
         <View
-          className="mb-5 rounded-3xl bg-card-light p-5 shadow-sm dark:bg-card-dark"
+          className="mb-6 rounded-3xl bg-card-light p-5 shadow-sm dark:bg-card-dark"
           style={{ borderWidth: 1, borderColor: colors.border }}
         >
           <Text className="mb-4 text-base font-bold text-slate-900 dark:text-slate-100">
@@ -168,28 +192,6 @@ export default function ProfileScreen() {
           </Pressable>
         </View>
 
-        {/* Acesso às Configurações */}
-        <Pressable
-          onPress={() => router.push('/(app)/settings')}
-          className="mb-5 flex-row items-center justify-between rounded-3xl bg-card-light p-5 shadow-sm active:opacity-85 dark:bg-card-dark"
-          style={{ borderWidth: 1, borderColor: colors.border }}
-        >
-          <View className="flex-row items-center gap-3">
-            <View className="h-11 w-11 items-center justify-center rounded-2xl bg-primary/15">
-              <Settings size={20} color="#5E35B1" />
-            </View>
-            <View>
-              <Text className="text-base font-bold text-slate-900 dark:text-slate-100">
-                Configurações
-              </Text>
-              <Text className="text-xs text-slate-500 dark:text-slate-400">
-                Tema, Bloqueio do App (Biometria/PIN/Desenho) e Sync
-              </Text>
-            </View>
-          </View>
-          <ChevronRight size={20} color={colors.textMuted} />
-        </Pressable>
-
         {/* Botão de Sair */}
         <Pressable
           onPress={handleConfirmSignOut}
@@ -197,6 +199,13 @@ export default function ProfileScreen() {
         >
           <LogOut size={18} color="#EF4444" />
           <Text className="text-sm font-bold text-expense">Sair da conta</Text>
+        </Pressable>
+        <Pressable
+          onPress={handleConfirmDeleteAccount}
+          className="mt-3 flex-row items-center justify-center gap-2 rounded-2xl bg-expense py-4 active:opacity-80"
+        >
+          <Trash2 size={18} color="#FFFFFF" />
+          <Text className="text-sm font-bold text-white">Excluir conta permanentemente</Text>
         </Pressable>
       </ScrollView>
     </SafeAreaView>

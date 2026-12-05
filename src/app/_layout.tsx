@@ -6,6 +6,7 @@ import { StatusBar } from 'expo-status-bar';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AppLockScreen } from '@/components/security/AppLockScreen';
+import { CustomCalculatorKeyboard } from '@/components/common/CustomCalculatorKeyboard';
 import { initializeDatabase } from '@/database/sqlite';
 import { AuthProvider, useAuth } from '@/services/auth/AuthProvider';
 import { syncEngine } from '@/services/syncEngine';
@@ -69,7 +70,9 @@ export default function RootLayout() {
       <SafeAreaProvider>
         <ThemeProvider>
           <AuthProvider>
-            <RootNavigationGuard />
+            <CustomCalculatorKeyboard>
+              <RootNavigationGuard />
+            </CustomCalculatorKeyboard>
           </AuthProvider>
         </ThemeProvider>
       </SafeAreaProvider>

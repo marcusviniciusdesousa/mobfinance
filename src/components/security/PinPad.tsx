@@ -15,6 +15,7 @@ interface PinPadProps {
   onChange: (next: string) => void;
   onComplete: (pin: string) => void;
   error?: boolean;
+  disabled?: boolean;
   showBiometricButton?: boolean;
   onBiometricPress?: () => void;
 }
@@ -32,6 +33,7 @@ export function PinPad({
   onChange,
   onComplete,
   error = false,
+  disabled = false,
   showBiometricButton = false,
   onBiometricPress,
 }: PinPadProps) {
@@ -55,7 +57,7 @@ export function PinPad({
   }));
 
   function handleDigitPress(digit: string) {
-    if (value.length >= length) return;
+    if (disabled || value.length >= length) return;
     const next = `${value}${digit}`;
     onChange(next);
     if (next.length === length) {
@@ -64,7 +66,7 @@ export function PinPad({
   }
 
   function handleBackspace() {
-    if (value.length === 0) return;
+    if (disabled || value.length === 0) return;
     onChange(value.slice(0, -1));
   }
 
@@ -100,7 +102,8 @@ export function PinPad({
                   <Pressable
                     key="bio"
                     onPress={onBiometricPress}
-                    className="h-16 flex-1 items-center justify-center rounded-2xl bg-primary/10 active:opacity-75"
+                    disabled={disabled}
+                    className="h-16 flex-1 items-center justify-center rounded-2xl bg-primary/10 active:opacity-75 disabled:opacity-40"
                   >
                     <Fingerprint size={24} color="#5E35B1" />
                   </Pressable>
@@ -112,7 +115,8 @@ export function PinPad({
                   <Pressable
                     key="backspace"
                     onPress={handleBackspace}
-                    className="h-16 flex-1 items-center justify-center rounded-2xl bg-slate-100 active:opacity-70 dark:bg-slate-800"
+                    disabled={disabled}
+                    className="h-16 flex-1 items-center justify-center rounded-2xl bg-slate-100 active:opacity-70 disabled:opacity-40 dark:bg-slate-800"
                   >
                     <Delete size={22} color={colors.text} />
                   </Pressable>
@@ -123,7 +127,8 @@ export function PinPad({
                 <Pressable
                   key={cell}
                   onPress={() => handleDigitPress(cell)}
-                  className="h-16 flex-1 items-center justify-center rounded-2xl bg-card-light shadow-sm active:scale-95 active:opacity-80 dark:bg-card-dark"
+                  disabled={disabled}
+                  className="h-16 flex-1 items-center justify-center rounded-2xl bg-card-light shadow-sm active:scale-95 active:opacity-80 disabled:opacity-40 dark:bg-card-dark"
                   style={{ borderWidth: 1, borderColor: colors.border }}
                 >
                   <Text className="text-2xl font-bold text-slate-900 dark:text-slate-100">

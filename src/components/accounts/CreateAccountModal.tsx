@@ -1,21 +1,32 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BackHandler,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
+  StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Animated, { SlideInDown } from 'react-native-reanimated';
-import { Check, X } from 'lucide-react-native';
+import { ArrowLeft, Building2, ChevronRight, Search, X } from 'lucide-react-native';
 import { BankBadge } from '@/components/accounts/BankBadge';
+import {
+  CalculatorAmountField,
+  CalculatorScrollView,
+} from '@/components/common/CustomCalculatorKeyboard';
 import { BRAZILIAN_BANKS, type BankPreset } from '@/constants/banks';
 import { createAccountOffline } from '@/database/sqlite';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type { AccountType } from '@/types/database';
+import {
+  formatCurrencyMaskBRL,
+  numberToCurrencyMaskBRL,
+  parseCurrencyMaskBRL,
+} from '@/utils/currencyMask';
 
 interface CreateAccountModalProps {
   visible: boolean;
@@ -31,6 +42,8 @@ const ACCOUNT_TYPES: { label: string; value: AccountType }[] = [
   { label: 'Investimento', value: 'investment' },
 ];
 
+const MANUAL_ACCOUNT_COLOR = '#5E35B1';
+
 export function CreateAccountModal({
   visible,
   userId,
@@ -39,86 +52,133 @@ export function CreateAccountModal({
 }: CreateAccountModalProps) {
   const { colors } = useAppTheme();
 
-  const [selectedBank, setSelectedBank] = useState<BankPreset>(BRAZILIAN_BANKS[0]);
+  const [step, setStep] = useState<1 | 2>(1);
+  const [selectedBank, setSelectedBank] = useState<BankPreset | null>(null);
+  const [search, setSearch] = useState('');
   const [customName, setCustomName] = useState('');
   const [accountType, setAccountType] = useState<AccountType>('checking');
-  const [initialBalance, setInitialBalance] = useState('');
+  const [initialBalance, setInitialBalance] = useState(formatCurrencyMaskBRL(''));
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (visible) {
-      setSelectedBank(BRAZILIAN_BANKS[0]);
-      setAccountType(BRAZILIAN_BANKS[0].defaultAccountType);
+      setStep(1);
+      setSelectedBank(null);
+      setSearch('');
+      setAccountType('checking');
       setCustomName('');
-      setInitialBalance('');
+      setInitialBalance(formatCurrencyMaskBRL(''));
       setErrorMessage(null);
     }
   }, [visible]);
 
-  function handleSelectBank(bank: BankPreset) {
+  const filteredBanks = useMemo(() => {
+    const query = search.trim().toLocaleLowerCase('pt-BR');
+    if (!query) return BRAZILIAN_BANKS;
+    return BRAZILIAN_BANKS.filter(
+      (bank) =>
+        bank.name.toLocaleLowerCase('pt-BR').includes(query) ||
+        bank.shortName.toLocaleLowerCase('pt-BR').includes(query)
+    );
+  }, [search]);
+
+  useEffect(() => {
+    if (!visible) return;
+
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      onClose();
+      return true;
+    });
+
+    return () => subscription.remove();
+  }, [onClose, visible]);
+
+  if (!visible) return null;
+
+  function handleSelectBank(bank: BankPreset | null) {
     setSelectedBank(bank);
-    setAccountType(bank.defaultAccountType);
+    setAccountType(bank?.defaultAccountType ?? 'checking');
+    setCustomName('');
+    setInitialBalance(formatCurrencyMaskBRL(''));
     setErrorMessage(null);
+    setStep(2);
   }
 
   function handleSave() {
-    const finalName = customName.trim() || selectedBank.name;
+    const finalName = customName.trim() || selectedBank?.name || '';
     if (!finalName) {
       setErrorMessage('Informe o nome da conta.');
       return;
     }
 
-    const sanitizedBalance = initialBalance.replace(/\s/g, '').replace(',', '.');
-    const parsedBalance = sanitizedBalance ? Number.parseFloat(sanitizedBalance) : 0;
-    if (Number.isNaN(parsedBalance)) {
-      setErrorMessage('Informe um saldo inicial numérico válido.');
-      return;
+    try {
+      createAccountOffline({
+        userId,
+        name: finalName,
+        type: accountType,
+        bankPreset: selectedBank?.id ?? null,
+        icon: selectedBank?.icon ?? 'building',
+        color: selectedBank?.primaryColor ?? MANUAL_ACCOUNT_COLOR,
+        initialBalance: parseCurrencyMaskBRL(initialBalance),
+      });
+
+      onCreated();
+      onClose();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Não foi possível criar a conta.');
     }
-
-    createAccountOffline({
-      userId,
-      name: finalName,
-      type: accountType,
-      bankPreset: selectedBank.id,
-      icon: selectedBank.icon,
-      color: selectedBank.primaryColor,
-      initialBalance: parsedBalance,
-    });
-
-    onCreated();
-    onClose();
   }
 
   return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="fade"
-      onRequestClose={onClose}
-      statusBarTranslucent
+    <View
+      pointerEvents="box-none"
+      style={[StyleSheet.absoluteFill, { zIndex: 50, elevation: 50 }]}
     >
+      <Pressable
+        onPress={onClose}
+        accessibilityLabel="Fechar criação de conta"
+        style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.6)' }]}
+      />
       <KeyboardAvoidingView
-        className="flex-1 justify-end bg-black/55"
+        pointerEvents="box-none"
+        style={[StyleSheet.absoluteFill, { justifyContent: 'flex-end' }]}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <Pressable className="flex-1" onPress={onClose} />
-
         <Animated.View
-          entering={SlideInDown.duration(220)}
-          className="max-h-[88%] rounded-t-[32px] bg-card-light px-5 pb-8 pt-4 dark:bg-card-dark"
+          entering={SlideInDown.duration(240)}
+          className="rounded-t-[32px] bg-card-light dark:bg-card-dark"
+          style={{
+            height: '88%',
+            flexShrink: 1,
+            overflow: 'hidden',
+          }}
         >
-          {/* Indicador de Bottom Sheet */}
+          <SafeAreaView className="flex-1 px-5 pt-4" edges={['bottom']}>
           <View className="mb-4 items-center">
             <View className="h-1.5 w-12 rounded-full bg-slate-300 dark:bg-slate-600" />
           </View>
 
           <View className="mb-4 flex-row items-center justify-between">
-            <View>
+            {step === 2 ? (
+              <Pressable
+                onPress={() => {
+                  setErrorMessage(null);
+                  setStep(1);
+                }}
+                accessibilityLabel="Voltar para instituições"
+                className="mr-3 h-10 w-10 items-center justify-center rounded-full bg-background-light dark:bg-background-dark"
+              >
+                <ArrowLeft size={18} color={colors.primary} />
+              </Pressable>
+            ) : null}
+            <View className="flex-1">
               <Text className="text-xl font-bold text-slate-900 dark:text-slate-100">
-                Nova Conta
+                {step === 1 ? 'Criar conta' : selectedBank?.name ?? 'Conta manual'}
               </Text>
               <Text className="text-xs text-slate-500 dark:text-slate-400">
-                Escolha o banco ou carteira e informe o saldo atual
+                {step === 1
+                  ? 'Selecione uma instituição ou crie manualmente'
+                  : 'Informe o saldo inicial e os detalhes'}
               </Text>
             </View>
             <Pressable
@@ -129,116 +189,180 @@ export function CreateAccountModal({
             </Pressable>
           </View>
 
-          <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
-            {errorMessage ? (
-              <View className="mb-4 rounded-xl border border-expense/30 bg-expense/10 px-4 py-2.5">
-                <Text className="text-xs font-medium text-expense">{errorMessage}</Text>
-              </View>
-            ) : null}
-
-            {/* Grade de Bancos Brasileiros */}
-            <Text className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Instituição Financeira
-            </Text>
-            <View className="mb-5 flex-row flex-wrap gap-2">
-              {BRAZILIAN_BANKS.map((bank) => {
-                const isSelected = selectedBank.id === bank.id;
-                return (
-                  <Pressable
-                    key={bank.id}
-                    onPress={() => handleSelectBank(bank)}
-                    className={`w-[31.5%] items-center rounded-2xl border p-2.5 ${
-                      isSelected
-                        ? 'border-primary bg-primary/10'
-                        : 'border-slate-200 bg-background-light dark:border-slate-700 dark:bg-background-dark'
-                    }`}
-                  >
-                    <View className="relative">
-                      <BankBadge bankPreset={bank.id} size="sm" />
-                      {isSelected ? (
-                        <View className="absolute -right-1 -top-1 h-4 w-4 items-center justify-center rounded-full bg-primary">
-                          <Check size={10} color="#FFFFFF" />
-                        </View>
-                      ) : null}
-                    </View>
-                    <Text
-                      className={`mt-1.5 text-center text-[11px] font-semibold ${
-                        isSelected
-                          ? 'text-primary dark:text-primary-light'
-                          : 'text-slate-700 dark:text-slate-300'
-                      }`}
-                      numberOfLines={1}
-                    >
-                      {bank.shortName}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* Nome Personalizado */}
-            <Text className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Nome personalizado (opcional)
-            </Text>
-            <TextInput
-              value={customName}
-              onChangeText={setCustomName}
-              placeholder={selectedBank.name}
-              placeholderTextColor={colors.textMuted}
-              className="mb-4 rounded-2xl border border-slate-200 bg-background-light px-4 py-3 text-base text-slate-900 dark:border-slate-700 dark:bg-background-dark dark:text-slate-100"
-            />
-
-            {/* Tipo da Conta */}
-            <Text className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Tipo de conta
-            </Text>
-            <View className="mb-4 flex-row flex-wrap gap-2">
-              {ACCOUNT_TYPES.map((item) => {
-                const active = accountType === item.value;
-                return (
-                  <Pressable
-                    key={item.value}
-                    onPress={() => setAccountType(item.value)}
-                    className={`rounded-xl px-3.5 py-2 ${
-                      active
-                        ? 'bg-primary'
-                        : 'border border-slate-200 bg-background-light dark:border-slate-700 dark:bg-background-dark'
-                    }`}
-                  >
-                    <Text
-                      className={`text-xs font-semibold ${
-                        active ? 'text-white' : 'text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      {item.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* Saldo Inicial */}
-            <Text className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Saldo inicial (R$)
-            </Text>
-            <TextInput
-              value={initialBalance}
-              onChangeText={setInitialBalance}
-              placeholder="0,00"
-              placeholderTextColor={colors.textMuted}
-              keyboardType="decimal-pad"
-              className="mb-6 rounded-2xl border border-slate-200 bg-background-light px-4 py-3 text-base text-slate-900 dark:border-slate-700 dark:bg-background-dark dark:text-slate-100"
-            />
-
-            <Pressable
-              onPress={handleSave}
-              className="items-center justify-center rounded-2xl bg-primary py-4 active:opacity-85"
+          {step === 1 ? (
+            <ScrollView
+              className="flex-1"
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
             >
-              <Text className="text-base font-bold text-white">Adicionar Conta</Text>
-            </Pressable>
-          </ScrollView>
+              <Pressable
+                onPress={() => handleSelectBank(null)}
+                className="mb-4 flex-row items-center rounded-2xl border border-primary/30 bg-primary/10 px-4 py-4 active:opacity-80"
+              >
+                <View className="mr-3 h-11 w-11 items-center justify-center rounded-full bg-primary">
+                  <Building2 size={20} color="#FFFFFF" />
+                </View>
+                <View className="flex-1">
+                  <Text className="text-sm font-bold text-primary dark:text-primary-light">
+                    Criar conta manualmente
+                  </Text>
+                  <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    Sem instituição bancária
+                  </Text>
+                </View>
+                <ChevronRight size={20} color={colors.primary} />
+              </Pressable>
+
+              <View className="mb-3 flex-row items-center rounded-2xl border border-slate-200 bg-background-light px-3 dark:border-slate-700 dark:bg-background-dark">
+                <Search size={18} color={colors.textMuted} />
+                <TextInput
+                  value={search}
+                  onChangeText={setSearch}
+                  placeholder="Buscar banco"
+                  placeholderTextColor={colors.textMuted}
+                  accessibilityLabel="Buscar instituição financeira"
+                  className="h-12 flex-1 px-3 text-sm text-slate-900 dark:text-slate-100"
+                />
+                {search ? (
+                  <Pressable
+                    onPress={() => setSearch('')}
+                    accessibilityLabel="Limpar busca"
+                    className="p-2"
+                  >
+                    <X size={16} color={colors.textMuted} />
+                  </Pressable>
+                ) : null}
+              </View>
+
+              {filteredBanks.length > 0 ? (
+                <View className="overflow-hidden rounded-2xl bg-background-light dark:bg-background-dark">
+                  {filteredBanks.map((bank, index) => (
+                    <Pressable
+                      key={bank.id}
+                      onPress={() => handleSelectBank(bank)}
+                      className={`flex-row items-center px-4 py-3.5 active:bg-primary/5 ${
+                        index < filteredBanks.length - 1
+                          ? 'border-b border-slate-200 dark:border-slate-700'
+                          : ''
+                      }`}
+                    >
+                      <BankBadge bankPreset={bank.id} size="md" shape="circle" />
+                      <View className="ml-3 flex-1">
+                        <Text className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {bank.name}
+                        </Text>
+                        <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                          {bank.shortName}
+                        </Text>
+                      </View>
+                      <ChevronRight size={19} color={colors.textMuted} />
+                    </Pressable>
+                  ))}
+                </View>
+              ) : (
+                <Text className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                  Nenhuma instituição encontrada.
+                </Text>
+              )}
+            </ScrollView>
+          ) : (
+            <>
+              <CalculatorScrollView
+                className="flex-1"
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+              >
+                <View className="mb-5 flex-row items-center rounded-2xl bg-background-light p-3 dark:bg-background-dark">
+                  <BankBadge
+                    bankPreset={selectedBank?.id}
+                    fallbackColor={selectedBank?.primaryColor ?? MANUAL_ACCOUNT_COLOR}
+                    size="md"
+                    shape="circle"
+                  />
+                  <View className="ml-3 flex-1">
+                    <Text className="text-xs text-slate-500 dark:text-slate-400">
+                      Instituição
+                    </Text>
+                    <Text className="mt-0.5 text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {selectedBank?.name ?? 'Conta manual'}
+                    </Text>
+                  </View>
+                </View>
+
+                <CalculatorAmountField
+                  label="Saldo inicial"
+                  value={parseCurrencyMaskBRL(initialBalance)}
+                  onChangeValue={(value) =>
+                    setInitialBalance(numberToCurrencyMaskBRL(value))
+                  }
+                  className="mb-5 rounded-2xl border border-slate-200 bg-background-light px-4 py-5 dark:border-slate-700 dark:bg-background-dark"
+                  labelClassName="text-center text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                  valueContainerClassName="mt-1 min-h-10 flex-row items-center justify-center"
+                  valueClassName="text-center text-3xl font-extrabold text-slate-900 dark:text-slate-100"
+                />
+
+                {errorMessage ? (
+                  <View className="mb-4 rounded-xl border border-expense/30 bg-expense/10 px-4 py-2.5">
+                    <Text className="text-xs font-medium text-expense">{errorMessage}</Text>
+                  </View>
+                ) : null}
+
+                <Text className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Nome da conta
+                </Text>
+                <TextInput
+                  value={customName}
+                  onChangeText={setCustomName}
+                  placeholder={selectedBank?.name ?? 'Ex.: Minha carteira'}
+                  placeholderTextColor={colors.textMuted}
+                  accessibilityLabel="Nome da conta"
+                  className="mb-5 h-12 rounded-2xl border border-slate-200 bg-background-light px-4 text-sm text-slate-900 dark:border-slate-700 dark:bg-background-dark dark:text-slate-100"
+                />
+
+                <Text className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Tipo da conta
+                </Text>
+                <View className="mb-4 flex-row flex-wrap gap-2">
+                  {ACCOUNT_TYPES.map((item) => {
+                    const active = accountType === item.value;
+                    return (
+                      <Pressable
+                        key={item.value}
+                        onPress={() => setAccountType(item.value)}
+                        className={`rounded-xl px-3.5 py-2.5 ${
+                          active
+                            ? 'bg-primary'
+                            : 'border border-slate-200 bg-background-light dark:border-slate-700 dark:bg-background-dark'
+                        }`}
+                      >
+                        <Text
+                          className={`text-xs font-semibold ${
+                            active ? 'text-white' : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {item.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </CalculatorScrollView>
+
+              <View className="border-t border-slate-200 pt-4 dark:border-slate-700">
+                <Pressable
+                  onPress={handleSave}
+                  className="items-center justify-center rounded-2xl bg-primary py-4 active:opacity-85"
+                >
+                  <Text className="text-base font-extrabold tracking-wide text-white">
+                    SALVAR CONTA
+                  </Text>
+                </Pressable>
+              </View>
+            </>
+          )}
+          </SafeAreaView>
         </Animated.View>
       </KeyboardAvoidingView>
-    </Modal>
+    </View>
   );
 }

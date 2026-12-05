@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -8,30 +8,47 @@ import {
   Text,
   View,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
+  AlertCircle,
   ArrowLeft,
   Check,
   Cloud,
+  CloudOff,
+  DatabaseBackup,
+  Download,
+  FileSpreadsheet,
   Fingerprint,
   Grid3X3,
   Hash,
   Moon,
   RefreshCw,
+  RotateCcw,
   Shield,
   ShieldOff,
   Smartphone,
   Sun,
+  Upload,
   X,
 } from 'lucide-react-native';
 import { PatternLockGrid } from '@/components/security/PatternLockGrid';
 import { PinPad } from '@/components/security/PinPad';
 import { useAuth } from '@/services/auth/AuthProvider';
-import type { LockMethod } from '@/services/security/appLockStorage';
-import { syncEngine } from '@/services/syncEngine';
+import {
+  exportFullBackupFile,
+  pickAndImportMobillsCsv,
+  pickAndRestoreFullBackup,
+} from '@/services/migration/backupService';
+import {
+  isWeakPin,
+  setHideBalancesPreference,
+  type LockMethod,
+} from '@/services/security/appLockStorage';
+import { syncEngine, type SyncStatusSnapshot } from '@/services/syncEngine';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type { ThemeMode } from '@/types/database';
+import { clearAllUserRecordsOffline } from '@/database/sqlite';
 
 const THEME_OPTIONS: { label: string; value: ThemeMode; Icon: typeof Sun }[] = [
   { label: 'Claro', value: 'light', Icon: Sun },
@@ -39,10 +56,24 @@ const THEME_OPTIONS: { label: string; value: ThemeMode; Icon: typeof Sun }[] = [
   { label: 'Sistema', value: 'system', Icon: Smartphone },
 ];
 
+function formatSyncTimestamp(iso: string | null): string {
+  if (!iso) return 'Ainda não sincronizado nesta sessão';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleTimeString('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
 export default function SettingsScreen() {
   const {
     user,
     lockMethod,
+    hasPin,
+    hasPattern,
+    refreshProfile,
     configureBiometricLock,
     configurePinLock,
     configurePatternLock,
@@ -51,8 +82,15 @@ export default function SettingsScreen() {
   } = useAuth();
   const { themeMode, setThemeMode, colors } = useAppTheme();
   const router = useRouter();
+  const params = useLocalSearchParams<{ action?: string }>();
+  const handledActionRef = useRef<string | null>(null);
 
+  const [syncSnapshot, setSyncSnapshot] = useState<SyncStatusSnapshot>(() =>
+    syncEngine.getSnapshot()
+  );
   const [syncingNow, setSyncingNow] = useState(false);
+  const [clearingRecords, setClearingRecords] = useState(false);
+  const [migratingAction, setMigratingAction] = useState<'csv' | 'export' | 'restore' | null>(null);
 
   // Estado do Modal de Configuração de PIN
   const [pinModalVisible, setPinModalVisible] = useState(false);
@@ -61,6 +99,7 @@ export default function SettingsScreen() {
   const [firstPin, setFirstPin] = useState('');
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState(false);
+  const [pinHint, setPinHint] = useState<string | null>(null);
 
   // Estado do Modal de Configuração de Padrão 3x3
   const [patternModalVisible, setPatternModalVisible] = useState(false);
@@ -68,6 +107,65 @@ export default function SettingsScreen() {
   const [firstPattern, setFirstPattern] = useState<number[]>([]);
   const [patternError, setPatternError] = useState(false);
   const [patternHint, setPatternHint] = useState('Desenhe um padrão conectando ao menos 4 pontos');
+
+  useEffect(() => {
+    const unsubscribe = syncEngine.subscribe(setSyncSnapshot);
+    return unsubscribe;
+  }, []);
+
+  const handleImportMobillsCsv = useCallback(async () => {
+    if (!user?.id) return;
+    setMigratingAction('csv');
+    try {
+      const summary = await pickAndImportMobillsCsv(user.id);
+      if (!summary) return;
+
+      void syncEngine.syncPendingQueue();
+
+      Alert.alert(
+        'Importação concluída!',
+        `Lidas: ${summary.totalRowsRead} linhas\n` +
+          `Importadas: ${summary.importedTransactions} transações\n` +
+          `Duplicadas ignoradas: ${summary.skippedDuplicates}\n` +
+          `Contas criadas: ${summary.createdAccounts}\n` +
+          `Categorias criadas: ${summary.createdCategories}`
+      );
+    } catch (err) {
+      Alert.alert(
+        'Erro ao importar CSV',
+        err instanceof Error ? err.message : 'Não foi possível ler o arquivo selecionado.'
+      );
+    } finally {
+      setMigratingAction(null);
+    }
+  }, [user?.id]);
+
+  const handleExportBackup = useCallback(async () => {
+    if (!user?.id) return;
+    setMigratingAction('export');
+    try {
+      await exportFullBackupFile(user.id);
+    } catch (err) {
+      Alert.alert(
+        'Erro ao exportar backup',
+        err instanceof Error ? err.message : 'Não foi possível gerar o arquivo de backup.'
+      );
+    } finally {
+      setMigratingAction(null);
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    const action = typeof params.action === 'string' ? params.action : null;
+    if (!action || !user?.id || handledActionRef.current === action) return;
+    handledActionRef.current = action;
+
+    if (action === 'import-csv') {
+      void handleImportMobillsCsv();
+    } else if (action === 'export-backup') {
+      void handleExportBackup();
+    }
+  }, [params.action, user?.id, handleImportMobillsCsv, handleExportBackup]);
 
   async function handleSelectLockMethod(method: LockMethod) {
     if (method === 'none') {
@@ -90,6 +188,7 @@ export default function SettingsScreen() {
       setFirstPin('');
       setPinInput('');
       setPinError(false);
+      setPinHint(null);
       setPinModalVisible(true);
       return;
     }
@@ -105,6 +204,17 @@ export default function SettingsScreen() {
 
   async function handlePinComplete(pin: string) {
     if (pinStep === 'create') {
+      if (isWeakPin(pin)) {
+        setPinError(true);
+        setPinHint('Evite sequências simples (ex.: 1234) ou dígitos repetidos.');
+        setTimeout(() => {
+          setPinError(false);
+          setPinInput('');
+        }, 450);
+        return;
+      }
+
+      setPinHint(null);
       setFirstPin(pin);
       setPinInput('');
       setPinStep('confirm');
@@ -113,6 +223,7 @@ export default function SettingsScreen() {
 
     if (pin !== firstPin) {
       setPinError(true);
+      setPinHint('Os PINs não coincidem. Tente novamente.');
       setTimeout(() => {
         setPinError(false);
         setPinInput('');
@@ -168,7 +279,7 @@ export default function SettingsScreen() {
     if (!user?.id) return;
     setSyncingNow(true);
     try {
-      const pushResult = await syncEngine.syncPendingQueue();
+      const pushResult = await syncEngine.syncPendingQueue(true);
       const pullResult = await syncEngine.pullFromSupabase(user.id);
       const snapshot = syncEngine.getSnapshot();
 
@@ -183,7 +294,8 @@ export default function SettingsScreen() {
       if (snapshot.lastError || pushResult.failed > 0) {
         Alert.alert(
           'Sincronização incompleta',
-          'Alguns dados não puderam ser enviados agora. Verifique sua conexão ou tente novamente em instantes.'
+          snapshot.lastError ??
+            'Alguns dados não puderam ser enviados agora. Verifique sua conexão ou tente novamente em instantes.'
         );
         return;
       }
@@ -197,10 +309,96 @@ export default function SettingsScreen() {
     }
   }
 
+  async function handleRestoreBackup() {
+    if (!user?.id) return;
+    Alert.alert(
+      'Restaurar Backup Completo',
+      'Os registros do arquivo de backup serão mesclados/atualizados no banco local e enviados para a nuvem. Deseja continuar?',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Selecionar arquivo',
+          onPress: async () => {
+            setMigratingAction('restore');
+            try {
+              const summary = await pickAndRestoreFullBackup(user.id);
+              if (!summary) return;
+
+              void syncEngine.syncPendingQueue();
+
+              Alert.alert(
+                'Backup restaurado!',
+                `Contas: ${summary.accounts} • Categorias: ${summary.categories}\n` +
+                  `Transações: ${summary.transactions} • Cartões: ${summary.creditCards}\n` +
+                  `Faturas: ${summary.invoices} • Objetivos: ${summary.goals}`
+              );
+            } catch (err) {
+              Alert.alert(
+                'Erro na restauração',
+                err instanceof Error ? err.message : 'Arquivo de backup inválido.'
+              );
+            } finally {
+              setMigratingAction(null);
+            }
+          },
+        },
+      ]
+    );
+  }
+
+  function handleClearAllRecords() {
+    if (!user?.id || clearingRecords) return;
+    const currentUserId = user.id;
+
+    Alert.alert(
+      'Limpar todos os registros?',
+      'Todos os lançamentos, contas, cartões, faturas, categorias, metas, orçamentos e marcadores serão removidos permanentemente do dispositivo e da nuvem, deixando o app como um novo usuário. Deseja continuar?',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Limpar tudo',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setClearingRecords(true);
+              try {
+                clearAllUserRecordsOffline(currentUserId);
+                refreshProfile();
+                await setHideBalancesPreference(false, currentUserId);
+                const pushResult = await syncEngine.syncPendingQueue();
+                const snapshot = syncEngine.getSnapshot();
+
+                if (!snapshot.isOnline || snapshot.pendingCount > 0 || pushResult.failed > 0) {
+                  Alert.alert(
+                    'Registros limpos localmente',
+                    'Os dados foram removidos deste aparelho e a exclusão na nuvem será concluída automaticamente assim que houver conexão estável (não saia da conta enquanto houver itens pendentes).'
+                  );
+                } else {
+                  Alert.alert(
+                    'Registros limpos',
+                    'Todos os dados foram removidos do dispositivo e da nuvem com sucesso.'
+                  );
+                }
+              } catch (error) {
+                Alert.alert(
+                  'Não foi possível limpar os registros',
+                  error instanceof Error ? error.message : 'Tente novamente.'
+                );
+              } finally {
+                setClearingRecords(false);
+              }
+            })();
+          },
+        },
+      ]
+    );
+  }
+
   const lockOptions: {
     id: LockMethod;
     title: string;
     subtitle: string;
+    badge?: string;
     Icon: typeof Shield;
   }[] = [
     {
@@ -219,15 +417,31 @@ export default function SettingsScreen() {
       id: 'pin',
       title: 'PIN numérico',
       subtitle: 'Senha numérica customizada de 4 ou 6 dígitos',
+      badge: hasPin ? 'Alterar' : undefined,
       Icon: Hash,
     },
     {
       id: 'pattern',
       title: 'Desenho (Padrão 3x3)',
       subtitle: 'Grade interativa de 9 pontos com gesto contínuo',
+      badge: hasPattern ? 'Alterar' : undefined,
       Icon: Grid3X3,
     },
   ];
+
+  const syncStatusLabel = syncSnapshot.isSyncing
+    ? 'Sincronizando agora...'
+    : !syncSnapshot.isOnline
+      ? 'Offline (fila salva localmente)'
+      : syncSnapshot.pendingCount > 0
+        ? `${syncSnapshot.pendingCount} alteração(ões) na fila`
+        : 'Conectado e atualizado';
+
+  const syncStatusColor = syncSnapshot.lastError
+    ? '#EF4444'
+    : !syncSnapshot.isOnline || syncSnapshot.pendingCount > 0
+      ? '#F59E0B'
+      : '#26A69A';
 
   return (
     <SafeAreaView className="flex-1 bg-background-light dark:bg-background-dark">
@@ -318,7 +532,7 @@ export default function SettingsScreen() {
           </View>
 
           <View className="gap-2.5">
-            {lockOptions.map(({ id, title, subtitle, Icon }) => {
+            {lockOptions.map(({ id, title, subtitle, badge, Icon }) => {
               const active = lockMethod === id;
               return (
                 <Pressable
@@ -339,9 +553,18 @@ export default function SettingsScreen() {
                       <Icon size={18} color={active ? '#FFFFFF' : colors.textMuted} />
                     </View>
                     <View className="flex-1">
-                      <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {title}
-                      </Text>
+                      <View className="flex-row items-center gap-2">
+                        <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          {title}
+                        </Text>
+                        {badge ? (
+                          <View className="rounded-full bg-primary/15 px-2 py-0.5">
+                            <Text className="text-[10px] font-bold text-primary dark:text-primary-light">
+                              {badge}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
                       <Text className="text-xs text-slate-500 dark:text-slate-400">
                         {subtitle}
                       </Text>
@@ -359,28 +582,62 @@ export default function SettingsScreen() {
           </View>
         </View>
 
-        {/* Sincronização Manual */}
+        {/* Sincronização Manual e Diagnóstico */}
         <View
           className="rounded-3xl bg-card-light p-5 shadow-sm dark:bg-card-dark"
           style={{ borderWidth: 1, borderColor: colors.border }}
         >
-          <View className="mb-4 flex-row items-center gap-3">
-            <View className="h-10 w-10 items-center justify-center rounded-xl bg-income/15">
-              <Cloud size={20} color="#26A69A" />
+          <View className="mb-3 flex-row items-center gap-3">
+            <View
+              className="h-10 w-10 items-center justify-center rounded-xl"
+              style={{ backgroundColor: `${syncStatusColor}22` }}
+            >
+              {syncSnapshot.isOnline ? (
+                <Cloud size={20} color={syncStatusColor} />
+              ) : (
+                <CloudOff size={20} color={syncStatusColor} />
+              )}
             </View>
             <View className="flex-1">
               <Text className="text-base font-bold text-slate-900 dark:text-slate-100">
                 Sincronização em Nuvem
               </Text>
-              <Text className="text-xs text-slate-500 dark:text-slate-400">
-                O MobFinance sincroniza automaticamente quando há internet
+              <Text className="text-xs font-semibold" style={{ color: syncStatusColor }}>
+                {syncStatusLabel}
               </Text>
             </View>
           </View>
 
+          <View className="mb-4 rounded-2xl bg-background-light px-3.5 py-2.5 dark:bg-background-dark">
+            <View className="flex-row items-center justify-between py-1">
+              <Text className="text-xs text-slate-500 dark:text-slate-400">
+                Pendentes na fila:
+              </Text>
+              <Text className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                {syncSnapshot.pendingCount}
+              </Text>
+            </View>
+            <View className="flex-row items-center justify-between py-1">
+              <Text className="text-xs text-slate-500 dark:text-slate-400">
+                Última sincronização:
+              </Text>
+              <Text className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                {formatSyncTimestamp(syncSnapshot.lastSyncedAt)}
+              </Text>
+            </View>
+            {syncSnapshot.lastError ? (
+              <View className="mt-1.5 flex-row items-start gap-1.5 border-t border-slate-200 pt-2 dark:border-slate-700">
+                <AlertCircle size={14} color="#EF4444" />
+                <Text className="flex-1 text-[11px] font-medium text-expense">
+                  {syncSnapshot.lastError}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
           <Pressable
             onPress={() => void handleForceSync()}
-            disabled={syncingNow}
+            disabled={syncingNow || clearingRecords}
             className="flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-3.5 active:opacity-85"
           >
             {syncingNow ? (
@@ -393,6 +650,101 @@ export default function SettingsScreen() {
             )}
           </Pressable>
         </View>
+
+        {/* Migração & Backup Completo */}
+        <View
+          className="mt-5 rounded-3xl bg-card-light p-5 shadow-sm dark:bg-card-dark"
+          style={{ borderWidth: 1, borderColor: colors.border }}
+        >
+          <View className="mb-4 flex-row items-center gap-3">
+            <View className="h-10 w-10 items-center justify-center rounded-xl bg-primary/15">
+              <DatabaseBackup size={20} color="#5E35B1" />
+            </View>
+            <View className="flex-1">
+              <Text className="text-base font-bold text-slate-900 dark:text-slate-100">
+                Migração & Backup
+              </Text>
+              <Text className="text-xs text-slate-500 dark:text-slate-400">
+                Importe seu histórico do Mobills (.csv) ou faça backup total (.json)
+              </Text>
+            </View>
+          </View>
+
+          <View className="gap-2.5">
+            <Pressable
+              onPress={() => void handleImportMobillsCsv()}
+              disabled={migratingAction !== null}
+              className="flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-3.5 active:opacity-85"
+            >
+              {migratingAction === 'csv' ? (
+                <ActivityIndicator color="#FFFFFF" />
+              ) : (
+                <>
+                  <FileSpreadsheet size={18} color="#FFFFFF" />
+                  <Text className="text-sm font-bold text-white">
+                    Importar CSV do Mobills
+                  </Text>
+                </>
+              )}
+            </Pressable>
+
+            <View className="flex-row gap-2.5">
+              <Pressable
+                onPress={() => void handleExportBackup()}
+                disabled={migratingAction !== null}
+                className="flex-1 flex-row items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-background-light py-3 active:opacity-80 dark:border-slate-700 dark:bg-background-dark"
+              >
+                {migratingAction === 'export' ? (
+                  <ActivityIndicator color="#5E35B1" />
+                ) : (
+                  <>
+                    <Download size={16} color="#5E35B1" />
+                    <Text className="text-xs font-bold text-primary dark:text-primary-light">
+                      Exportar Backup
+                    </Text>
+                  </>
+                )}
+              </Pressable>
+
+              <Pressable
+                onPress={() => void handleRestoreBackup()}
+                disabled={migratingAction !== null}
+                className="flex-1 flex-row items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-background-light py-3 active:opacity-80 dark:border-slate-700 dark:bg-background-dark"
+              >
+                {migratingAction === 'restore' ? (
+                  <ActivityIndicator color="#26A69A" />
+                ) : (
+                  <>
+                    <Upload size={16} color="#26A69A" />
+                    <Text className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                      Restaurar Backup
+                    </Text>
+                  </>
+                )}
+              </Pressable>
+            </View>
+          </View>
+        </View>
+
+        <Pressable
+          onPress={handleClearAllRecords}
+          disabled={clearingRecords || syncingNow}
+          className="mt-5 flex-row items-center justify-center gap-2 rounded-2xl border border-expense/40 bg-expense/10 py-4 active:opacity-80 disabled:opacity-60"
+        >
+          {clearingRecords ? (
+            <>
+              <ActivityIndicator color="#EF4444" />
+              <Text className="text-sm font-bold text-expense">
+                Limpando dispositivo e nuvem...
+              </Text>
+            </>
+          ) : (
+            <>
+              <RotateCcw size={18} color="#EF4444" />
+              <Text className="text-sm font-bold text-expense">Limpar todos os registros</Text>
+            </>
+          )}
+        </Pressable>
       </ScrollView>
 
       {/* Modal de Criação de PIN */}
@@ -422,6 +774,7 @@ export default function SettingsScreen() {
                     onPress={() => {
                       setPinSize(len);
                       setPinInput('');
+                      setPinHint(null);
                     }}
                     className={`flex-1 items-center rounded-xl py-2 ${
                       pinSize === len
@@ -441,9 +794,15 @@ export default function SettingsScreen() {
               </View>
             ) : null}
 
-            <Text className="mb-5 text-center text-xs text-slate-500 dark:text-slate-400">
-              {pinError
-                ? 'Os PINs não coincidem. Tente novamente.'
+            <Text
+              className={`mb-5 text-center text-xs ${
+                pinError
+                  ? 'font-semibold text-expense'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {pinHint
+                ? pinHint
                 : pinStep === 'create'
                   ? `Digite um PIN de ${pinSize} dígitos`
                   : 'Digite o mesmo PIN novamente para confirmar'}

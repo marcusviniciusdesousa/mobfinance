@@ -1,5 +1,7 @@
+
 import NetInfo, { type NetInfoState } from '@react-native-community/netinfo';
 import {
+  enqueueSync,
   getDatabase,
   getPendingSyncCount,
   getPendingSyncItems,
@@ -7,6 +9,7 @@ import {
   initializeDatabase,
   markLocalRecordSynced,
   normalizeHomeCardsConfig,
+  purgeLocalDeletedRecord,
   removeSyncQueueItem,
   subscribeSyncQueueChange,
 } from '@/database/sqlite';
@@ -98,6 +101,7 @@ const TABLE_COLUMNS: Record<SyncableTableName, readonly string[]> = {
     'paid_amount',
     'status',
     'paid_at',
+    'paid_account_id',
     'updated_at',
   ],
   transactions: [
@@ -327,7 +331,7 @@ class SyncEngineService {
   /**
    * Processa a fila local `sync_queue` em ordem FIFO quando houver conexão e sessão ativa.
    */
-  public async syncPendingQueue(): Promise<{ synced: number; failed: number }> {
+  public async syncPendingQueue(manual = false): Promise<{ synced: number; failed: number }> {
     if (this.isSyncing) {
       return { synced: 0, failed: 0 };
     }
@@ -355,12 +359,19 @@ class SyncEngineService {
       return { synced: 0, failed: 0 };
     }
 
+    // Evita loop automático se o item do topo já falhou 3+ vezes (libera no clique manual)
+    if (!manual && items[0].retry_count >= 3) {
+      this.emit();
+      return { synced: 0, failed: 0 };
+    }
+
     this.isSyncing = true;
     this.lastError = null;
     this.emit();
 
     let synced = 0;
     let failed = 0;
+    const db = getDatabase();
 
     try {
       for (const item of items) {
@@ -376,12 +387,38 @@ class SyncEngineService {
             }
 
             removeSyncQueueItem(item.id);
+            purgeLocalDeletedRecord(item.table_name, item.record_id);
             synced += 1;
             continue;
           }
 
           const parsedPayload = JSON.parse(item.payload) as Record<string, unknown>;
           const cleanPayload = sanitizePayloadForSupabase(parsedPayload, item.table_name);
+          let deferDefaultAccountLink = false;
+          const pendingAccountId =
+            item.table_name === 'profiles' && typeof cleanPayload.default_account_id === 'string'
+              ? cleanPayload.default_account_id
+              : null;
+
+          if (pendingAccountId) {
+            const localAccount = db.getFirstSync<{ sync_status: string }>(
+              `SELECT sync_status FROM accounts WHERE id = ? AND sync_status != 'deleted'`,
+              [pendingAccountId]
+            );
+
+            if (!localAccount) {
+              // Conta órfã inexistente: limpa a referência localmente e no envio
+              cleanPayload.default_account_id = null;
+              db.runSync(`UPDATE profiles SET default_account_id = NULL WHERE id = ?`, [
+                item.record_id,
+              ]);
+            } else if (localAccount.sync_status !== 'synced') {
+              // Conta ainda não subiu para o Supabase: envia o perfil sem FK agora
+              // e agenda o vínculo para o fim da fila (após o INSERT da conta)
+              cleanPayload.default_account_id = null;
+              deferDefaultAccountLink = true;
+            }
+          }
 
           const { error } = await supabase
             .from(item.table_name)
@@ -392,13 +429,22 @@ class SyncEngineService {
           }
 
           removeSyncQueueItem(item.id);
-          markLocalRecordSynced(item.table_name, item.record_id);
+
+          if (deferDefaultAccountLink && pendingAccountId) {
+            enqueueSync('profiles', item.record_id, 'UPDATE', {
+              ...cleanPayload,
+              default_account_id: pendingAccountId,
+              updated_at: new Date().toISOString(),
+            });
+          } else {
+            markLocalRecordSynced(item.table_name, item.record_id);
+          }
+
           synced += 1;
         } catch (err) {
           incrementSyncRetry(item.id);
           failed += 1;
           this.lastError = err instanceof Error ? err.message : 'Erro desconhecido ao sincronizar.';
-          // Interrompe na primeira falha para manter a consistência FIFO entre dependências
           break;
         }
       }
@@ -470,8 +516,16 @@ class SyncEngineService {
               [remoteId]
             );
 
-            // Nunca sobrescreve alterações locais ainda não enviadas à nuvem
+            // Nunca sobrescreve alterações ou exclusões locais ainda não enviadas à nuvem
             if (localRow && localRow.sync_status !== 'synced') {
+              continue;
+            }
+
+            const pendingDelete = db.getFirstSync<{ id: number }>(
+              `SELECT id FROM sync_queue WHERE table_name = ? AND record_id = ? AND operation = 'DELETE' LIMIT 1`,
+              [table, remoteId]
+            );
+            if (pendingDelete) {
               continue;
             }
 

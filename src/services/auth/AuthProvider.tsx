@@ -10,10 +10,16 @@ import React, {
 import { AppState, Platform } from 'react-native';
 import * as LocalAuthentication from 'expo-local-authentication';
 import type { Session, User } from '@supabase/supabase-js';
-import { getLocalProfile, initializeDatabase, upsertLocalProfile } from '@/database/sqlite';
+import {
+  deleteUserAccountCascadeOffline,
+  getLocalProfile,
+  initializeDatabase,
+  upsertLocalProfile,
+} from '@/database/sqlite';
 import {
   clearAllAppLockSecrets,
   getAppLockConfig,
+  isWeakPin,
   saveLockMethod,
   savePatternSecret,
   savePinSecret,
@@ -47,6 +53,7 @@ interface AuthContextValue {
   signUp: (fullName: string, email: string, password: string) => Promise<AuthActionResult>;
   resetPassword: (email: string) => Promise<AuthActionResult>;
   signOut: () => Promise<void>;
+  deleteAccount: () => Promise<AuthActionResult>;
   refreshProfile: () => void;
   updateProfileName: (fullName: string) => Promise<AuthActionResult>;
   configureBiometricLock: () => Promise<AuthActionResult>;
@@ -132,8 +139,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       setProfile(local);
 
-      await syncEngine.pullFromSupabase(currentUser.id);
+      // 1º: Envia alterações/exclusões pendentes locais para a nuvem antes de baixar dados
       await syncEngine.syncPendingQueue();
+      // 2º: Só depois sincroniza registros atualizados do Supabase
+      await syncEngine.pullFromSupabase(currentUser.id);
       setProfile(getLocalProfile(currentUser.id));
     } catch {
       // Operação offline-first: falhas de rede durante bootstrap não impedem o uso local
@@ -216,8 +225,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async function bootstrapAuth() {
       try {
         initializeDatabase();
-        const [lockConfig, bioAvail, sessionResult] = await Promise.all([
-          getAppLockConfig(),
+        const [bioAvail, sessionResult] = await Promise.all([
           checkBiometricAvailability(),
           supabase.auth.getSession(),
         ]);
@@ -225,6 +233,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!mounted) return;
 
         const activeSession = sessionResult.data.session;
+        const lockConfig = await getAppLockConfig(activeSession?.user?.id ?? null);
+        if (!mounted) return;
+
         setLockMethod(lockConfig.method);
         lockMethodRef.current = lockConfig.method;
         setPinLength(lockConfig.pinLength);
@@ -257,8 +268,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!nextSession) {
         setIsLocked(false);
         setProfile(null);
+        setLockMethod('none');
+        lockMethodRef.current = 'none';
+        setHasPin(false);
+        setHasPattern(false);
       } else if (nextSession.user) {
-        void ensureLocalProfileAndSync(nextSession.user, lockMethodRef.current !== 'none');
+        void getAppLockConfig(nextSession.user.id).then((cfg) => {
+          setLockMethod(cfg.method);
+          lockMethodRef.current = cfg.method;
+          setPinLength(cfg.pinLength);
+          setHasPin(cfg.hasPin);
+          setHasPattern(cfg.hasPattern);
+          void ensureLocalProfileAndSync(nextSession.user, cfg.method !== 'none');
+        });
       }
     });
 
@@ -274,9 +296,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const prevState = appStateRef.current;
       appStateRef.current = nextState;
 
+      const leftForeground =
+        prevState === 'active' && (nextState === 'background' || nextState === 'inactive');
+      const returnedToForeground = prevState === 'background' && nextState === 'active';
+
       if (
-        prevState === 'background' &&
-        nextState === 'active' &&
+        (leftForeground || returnedToForeground) &&
         hasSessionRef.current &&
         lockMethodRef.current !== 'none' &&
         !isAuthenticatingRef.current
@@ -376,8 +401,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async (): Promise<void> => {
     setIsLocked(false);
+    try {
+      // Tenta descarregar exclusões/alterações pendentes antes de invalidar a sessão
+      await Promise.race([
+        syncEngine.syncPendingQueue(),
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    } catch {
+      // Não bloqueia o logout caso esteja offline
+    }
     await supabase.auth.signOut();
   }, []);
+
+  const deleteAccount = useCallback(async (): Promise<AuthActionResult> => {
+    if (!session?.user?.id) return { error: 'Usuário não autenticado.' };
+    const currentUserId = session.user.id;
+    try {
+      deleteUserAccountCascadeOffline(currentUserId);
+      await syncEngine.syncPendingQueue();
+      await clearAllAppLockSecrets(currentUserId);
+      await supabase.auth.signOut();
+      setProfile(null);
+      setIsLocked(false);
+      return { error: null };
+    } catch (error) {
+      return {
+        error: error instanceof Error
+          ? error.message
+          : 'Não foi possível excluir a conta permanentemente.',
+      };
+    }
+  }, [session?.user?.id]);
 
   const updateProfileName = useCallback(
     async (fullName: string): Promise<AuthActionResult> => {
@@ -442,22 +496,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    await saveLockMethod('biometric');
+    const uid = session?.user?.id ?? null;
+    await saveLockMethod('biometric', uid);
     setLockMethod('biometric');
     lockMethodRef.current = 'biometric';
     setBiometricAvailable(true);
     syncLockStateToProfile(true);
     return { error: null };
-  }, [syncLockStateToProfile]);
+  }, [session?.user?.id, syncLockStateToProfile]);
 
   const configurePinLock = useCallback(
     async (pin: string): Promise<AuthActionResult> => {
       if (!/^\d{4}$|^\d{6}$/.test(pin)) {
         return { error: 'O PIN precisa ter exatamente 4 ou 6 dígitos numéricos.' };
       }
+      if (isWeakPin(pin)) {
+        return {
+          error: 'Escolha um PIN mais seguro (evite sequências como 1234 ou dígitos repetidos).',
+        };
+      }
 
-      await savePinSecret(pin);
-      await saveLockMethod('pin');
+      const uid = session?.user?.id ?? null;
+      await savePinSecret(pin, uid);
+      await saveLockMethod('pin', uid);
       setPinLength(pin.length === 6 ? 6 : 4);
       setHasPin(true);
       setLockMethod('pin');
@@ -465,7 +526,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       syncLockStateToProfile(true);
       return { error: null };
     },
-    [syncLockStateToProfile]
+    [session?.user?.id, syncLockStateToProfile]
   );
 
   const configurePatternLock = useCallback(
@@ -474,34 +535,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { error: 'Conecte pelo menos 4 pontos na grade para salvar o padrão.' };
       }
 
-      await savePatternSecret(pattern);
-      await saveLockMethod('pattern');
+      const uid = session?.user?.id ?? null;
+      await savePatternSecret(pattern, uid);
+      await saveLockMethod('pattern', uid);
       setHasPattern(true);
       setLockMethod('pattern');
       lockMethodRef.current = 'pattern';
       syncLockStateToProfile(true);
       return { error: null };
     },
-    [syncLockStateToProfile]
+    [session?.user?.id, syncLockStateToProfile]
   );
 
   const disableAppLock = useCallback(async (): Promise<void> => {
-    await clearAllAppLockSecrets();
+    const uid = session?.user?.id ?? null;
+    await clearAllAppLockSecrets(uid);
     setLockMethod('none');
     lockMethodRef.current = 'none';
     setHasPin(false);
     setHasPattern(false);
     setIsLocked(false);
     syncLockStateToProfile(false);
-  }, [syncLockStateToProfile]);
+  }, [session?.user?.id, syncLockStateToProfile]);
 
-  const verifyPin = useCallback(async (pin: string): Promise<boolean> => {
-    return verifyPinSecret(pin);
-  }, []);
+  const verifyPin = useCallback(
+    async (pin: string): Promise<boolean> => {
+      return verifyPinSecret(pin, session?.user?.id ?? null);
+    },
+    [session?.user?.id]
+  );
 
-  const verifyPattern = useCallback(async (pattern: number[]): Promise<boolean> => {
-    return verifyPatternSecret(pattern);
-  }, []);
+  const verifyPattern = useCallback(
+    async (pattern: number[]): Promise<boolean> => {
+      return verifyPatternSecret(pattern, session?.user?.id ?? null);
+    },
+    [session?.user?.id]
+  );
 
   const lockApp = useCallback(() => {
     if (session && lockMethod !== 'none') {
@@ -527,6 +596,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       signUp,
       resetPassword,
       signOut,
+      deleteAccount,
       refreshProfile,
       updateProfileName,
       configureBiometricLock,
@@ -554,6 +624,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       signUp,
       resetPassword,
       signOut,
+      deleteAccount,
       refreshProfile,
       updateProfileName,
       configureBiometricLock,
