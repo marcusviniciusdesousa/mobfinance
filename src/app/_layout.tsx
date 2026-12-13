@@ -1,68 +1,33 @@
+import 'react-native-gesture-handler';
 import '../../global.css';
-import React, { useEffect } from 'react';
-import { ActivityIndicator, Text, View } from 'react-native';
-import { Slot, useRouter, useSegments } from 'expo-router';
+import React from 'react';
+import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { AppLockScreen } from '@/components/security/AppLockScreen';
-import { CustomCalculatorKeyboard } from '@/components/common/CustomCalculatorKeyboard';
-import { initializeDatabase } from '@/database/sqlite';
-import { AuthProvider, useAuth } from '@/services/auth/AuthProvider';
-import { syncEngine } from '@/services/syncEngine';
+import { AuthProvider } from '@/services/auth/AuthProvider';
 import { ThemeProvider, useAppTheme } from '@/theme/ThemeProvider';
+import { OfflineBlocker } from '@/components/common/OfflineBlocker';
+import { CustomCalculatorKeyboard } from '@/components/common/CustomCalculatorKeyboard';
 
-// Garante a criação imediata do banco SQLite local na inicialização do app
-initializeDatabase();
-
-function RootNavigationGuard() {
-  const { session, isLoading, isLocked } = useAuth();
+const RootNavigator = () => {
   const { isDark, colors } = useAppTheme();
-  const segments = useSegments();
-  const router = useRouter();
-
-  useEffect(() => {
-    const stopSync = syncEngine.start();
-    return () => {
-      stopSync();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (isLoading) return;
-
-    const inAuthGroup = segments[0] === '(auth)';
-
-    if (!session && !inAuthGroup) {
-      router.replace('/(auth)/login');
-    } else if (session && inAuthGroup) {
-      router.replace('/(app)');
-    }
-  }, [session, isLoading, segments, router]);
-
-  if (isLoading) {
-    return (
-      <View
-        className="flex-1 items-center justify-center"
-        style={{ backgroundColor: colors.background }}
-      >
-        <StatusBar style={isDark ? 'light' : 'dark'} />
-        <ActivityIndicator size="large" color="#5E35B1" />
-        <Text className="mt-4 text-sm font-medium text-slate-500 dark:text-slate-400">
-          Carregando MobFinance...
-        </Text>
-      </View>
-    );
-  }
 
   return (
-    <View className="flex-1" style={{ backgroundColor: colors.background }}>
-      <StatusBar style={isDark ? 'light' : 'dark'} />
-      <Slot />
-      {session && isLocked ? <AppLockScreen /> : null}
-    </View>
+    <OfflineBlocker>
+      <CustomCalculatorKeyboard>
+        <StatusBar style={isDark ? 'light' : 'dark'} backgroundColor={colors.background} />
+        <Stack
+          screenOptions={{
+            headerShown: false,
+            contentStyle: { backgroundColor: colors.background },
+            animation: 'fade_from_bottom',
+          }}
+        />
+      </CustomCalculatorKeyboard>
+    </OfflineBlocker>
   );
-}
+};
 
 export default function RootLayout() {
   return (
@@ -70,9 +35,7 @@ export default function RootLayout() {
       <SafeAreaProvider>
         <ThemeProvider>
           <AuthProvider>
-            <CustomCalculatorKeyboard>
-              <RootNavigationGuard />
-            </CustomCalculatorKeyboard>
+            <RootNavigator />
           </AuthProvider>
         </ThemeProvider>
       </SafeAreaProvider>

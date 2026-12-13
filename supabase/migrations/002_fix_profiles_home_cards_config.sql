@@ -4,17 +4,31 @@
 ALTER TABLE public.profiles
   ALTER COLUMN home_cards_config
   SET DEFAULT '[
-    {"id":"balance_summary","visible":true,"order":0},
-    {"id":"accounts_list","visible":true,"order":1},
-    {"id":"monthly_flow","visible":true,"order":2},
-    {"id":"recent_transactions","visible":true,"order":3}
+    {"key":"accounts","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"credit_cards","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"monthly_balance","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"expenses_by_category","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"planning","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"goals","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"recent_transactions","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"pending_bills","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"credit_limit_overview","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"daily_average","visible":true,"mode":"expanded","viewMode":"detailed"},
+    {"key":"spending_goal","visible":true,"mode":"expanded","viewMode":"detailed"}
   ]'::jsonb;
 
 UPDATE public.profiles
 SET home_cards_config = '[
-  {"id":"balance_summary","visible":true,"order":0},
-  {"id":"accounts_list","visible":true,"order":1},
-  {"id":"monthly_flow","visible":true,"order":2},
-  {"id":"recent_transactions","visible":true,"order":3}
+  {"key":"accounts","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"credit_cards","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"monthly_balance","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"expenses_by_category","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"planning","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"goals","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"recent_transactions","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"pending_bills","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"credit_limit_overview","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"daily_average","visible":true,"mode":"expanded","viewMode":"detailed"},
+  {"key":"spending_goal","visible":true,"mode":"expanded","viewMode":"detailed"}
 ]'::jsonb
 WHERE home_cards_config IS NULL;

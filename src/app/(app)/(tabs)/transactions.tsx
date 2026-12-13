@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import {
   ActivityIndicator,
   Alert,
   BackHandler,
+  Modal,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -25,25 +28,63 @@ import {
   Search,
   SlidersHorizontal,
   Wallet,
+  X,
 } from 'lucide-react-native';
+import { getCategoryIcon } from '@/constants/categoryIcons';
+import { supabase } from '@/services/supabase';
 import {
-  getCategoriesByUser,
   getAccountsByUser,
-  getTransactionsByMonth,
-  findCreditCardTransactionForTransaction,
+  getCategoriesByUser,
+  getCreditCardsByUser,
   getCreditCardTransactionsByMonth,
-  toggleTransactionPaidOffline,
-} from '@/database/sqlite';
+  getTransactionsByMonth,
+  toggleTransactionPaid,
+  type EnrichedCreditCardTransaction,
+} from '@/services/supabaseRepository';
 import { useTransactionModal } from '@/components/transactions/TransactionModalProvider';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type {
   Account,
   Category,
-  CreditCardTransaction,
+  InvoiceStatus,
   Transaction,
   TransactionType,
 } from '@/types/database';
+
+interface TransactionListItem extends Transaction {
+  cardTransaction?: EnrichedCreditCardTransaction;
+  invoiceStatus?: InvoiceStatus | null;
+}
+
+function cardTransactionToListItem(
+  cardTransaction: EnrichedCreditCardTransaction,
+  linkedAccountId: string | null,
+  invoiceStatus: InvoiceStatus | null
+): TransactionListItem {
+  return {
+    id: cardTransaction.id,
+    user_id: cardTransaction.user_id,
+    account_id: linkedAccountId ?? '',
+    destination_account_id: null,
+    category_id: cardTransaction.category_id,
+    type: 'expense',
+    amount: cardTransaction.amount,
+    description: cardTransaction.description,
+    notes: cardTransaction.notes,
+    transaction_date: cardTransaction.purchase_date,
+    is_paid: invoiceStatus === 'paid',
+    is_fixed: cardTransaction.is_fixed,
+    recurrence_type: 'none',
+    installment_group_id: cardTransaction.installment_group_id,
+    installment_number: cardTransaction.installment_number,
+    installment_total: cardTransaction.installment_total,
+    created_at: cardTransaction.created_at,
+    updated_at: cardTransaction.updated_at,
+    cardTransaction,
+    invoiceStatus,
+  };
+}
 
 type TypeFilter = 'all' | 'income' | 'expense' | 'transfer';
 type StatusFilter = 'all' | 'paid' | 'pending';
@@ -81,7 +122,7 @@ const SORT_FILTERS: { value: SortFilter; label: string }[] = [
 
 function isTransactionType(
   value: string | null | undefined
-): value is Exclude<TransactionType, 'adjustment'> {
+): value is TransactionType {
   return value === 'income' || value === 'expense' || value === 'transfer';
 }
 
@@ -116,11 +157,10 @@ function formatTransactionDate(date: string): string {
 function getTransactionTypeLabel(type: TransactionType): string {
   if (type === 'income') return 'Receita';
   if (type === 'expense') return 'Despesa';
-  if (type === 'transfer') return 'Transferência';
-  return 'Ajuste';
+  return 'Transferência';
 }
 
-function getTransactionAmount(transaction: Transaction): string {
+function getTransactionAmount(transaction: TransactionListItem): string {
   const amount = formatCurrencyBRL(Math.abs(transaction.amount));
   if (transaction.type === 'income') return `+ ${amount}`;
   if (transaction.type === 'expense') return `- ${amount}`;
@@ -133,7 +173,7 @@ function getStatusFilterLabel(status: StatusFilter, type: TypeFilter): string {
   return status === 'paid' ? 'Paga' : 'Não paga';
 }
 
-function getTransactionStatusLabel(transaction: Transaction): string {
+function getTransactionStatusLabel(transaction: TransactionListItem): string {
   if (transaction.type === 'income') {
     return transaction.is_paid ? 'Recebida' : 'Não recebida';
   }
@@ -164,9 +204,15 @@ export default function TransactionsScreen() {
     return new Date(now.getFullYear(), now.getMonth(), 1);
   });
   const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [cardTransactions, setCardTransactions] = useState<
-    (CreditCardTransaction & { cardName: string; cardColor: string })[]
-  >([]);
+  const [cardTransactions, setCardTransactions] = useState<EnrichedCreditCardTransaction[]>([]);
+  const [cardAccountMap, setCardAccountMap] = useState<Record<string, string | null>>({});
+  const [invoiceStatusMap, setInvoiceStatusMap] = useState<Record<string, InvoiceStatus>>({});
+  const [filterOptions, setFilterOptions] = useState<{
+    accounts: Account[];
+    categories: Category[];
+    error: string | null;
+  }>({ accounts: [], categories: [], error: null });
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [currentBalance, setCurrentBalance] = useState(0);
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>(() =>
@@ -178,6 +224,7 @@ export default function TransactionsScreen() {
   const [sortFilter, setSortFilter] = useState<SortFilter>('date_desc');
   const [filterSheetVisible, setFilterSheetVisible] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const activeDate = routeMonth ?? selectedDate;
@@ -185,57 +232,104 @@ export default function TransactionsScreen() {
   const yearMonth = formatYearMonth(activeDate);
   const monthLabel = `${MONTH_NAMES_PT[activeDate.getMonth()]} ${activeDate.getFullYear()}`;
   const userId = user?.id;
-  const filterOptions = useMemo(() => {
-    if (!userId) return { accounts: [], categories: [], error: null };
-    try {
-      return {
-        accounts: getAccountsByUser(userId),
-        categories: getCategoriesByUser(userId),
-        error: null,
-      };
-    } catch (error) {
-      return {
-        accounts: [],
-        categories: [],
-        error: error instanceof Error ? error.message : 'Não foi possível carregar os filtros.',
-      };
-    }
-  }, [userId]);
 
-  const loadTransactions = useCallback(() => {
+  const loadSeqRef = useRef(0);
+
+  const loadTransactions = useCallback(async (options?: { silent?: boolean }) => {
+    const seq = ++loadSeqRef.current;
     setLoadError(null);
     if (!userId) {
       setTransactions([]);
       setCardTransactions([]);
+      setCardAccountMap({});
+      setInvoiceStatusMap({});
+      setFilterOptions({ accounts: [], categories: [], error: null });
       setCurrentBalance(0);
       setIsLoading(false);
       return;
     }
 
-    setIsLoading(true);
+    if (!options?.silent) setIsLoading(true);
     try {
-      setTransactions(getTransactionsByMonth(userId, yearMonth, null));
-      setCardTransactions(getCreditCardTransactionsByMonth(userId, yearMonth));
+      const [monthTransactions, monthCardTransactions, accounts, categories, cards] =
+        await Promise.all([
+          getTransactionsByMonth(userId, yearMonth),
+          getCreditCardTransactionsByMonth(userId, yearMonth),
+          getAccountsByUser(userId),
+          getCategoriesByUser(userId),
+          getCreditCardsByUser(userId),
+        ]);
+
+      const invoiceIds = Array.from(
+        new Set(
+          monthCardTransactions
+            .map((tx) => tx.invoice_id)
+            .filter((id): id is string => Boolean(id))
+        )
+      );
+      const nextInvoiceStatusMap: Record<string, InvoiceStatus> = {};
+      if (invoiceIds.length > 0) {
+        const { data: invRows, error: invError } = await supabase
+          .from('credit_card_invoices')
+          .select('id, status')
+          .eq('user_id', userId)
+          .in('id', invoiceIds);
+        if (invError) throw new Error(invError.message);
+        for (const inv of invRows ?? []) {
+          nextInvoiceStatusMap[inv.id] = inv.status as InvoiceStatus;
+        }
+      }
+
+      if (seq !== loadSeqRef.current) return; // resposta de um mês/requisição antiga
+      const nextCardAccountMap: Record<string, string | null> = {};
+      for (const card of cards) {
+        nextCardAccountMap[card.id] = card.account_id ?? null;
+      }
+
+      setTransactions(monthTransactions);
+      setCardTransactions(monthCardTransactions);
+      setCardAccountMap(nextCardAccountMap);
+      setInvoiceStatusMap(nextInvoiceStatusMap);
+      setFilterOptions({ accounts, categories, error: null });
       setCurrentBalance(
-        getAccountsByUser(userId)
+        accounts
           .filter((account) => account.include_in_total)
           .reduce((total, account) => total + account.current_balance, 0)
       );
-    } catch {
+    } catch (error) {
+      if (seq !== loadSeqRef.current) return;
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Não foi possível carregar as transações. Tente novamente.';
       setLoadError('Não foi possível carregar as transações. Tente novamente.');
       setTransactions([]);
       setCardTransactions([]);
       setCurrentBalance(0);
+      Alert.alert('Erro ao carregar transações', message);
     } finally {
-      setIsLoading(false);
+      if (seq === loadSeqRef.current) setIsLoading(false);
     }
   }, [userId, yearMonth]);
 
   useFocusEffect(
     useCallback(() => {
-      loadTransactions();
+      void loadTransactions();
     }, [loadTransactions])
   );
+
+  useOnDataChangedWhenFocused(() => {
+    void loadTransactions({ silent: true });
+  });
+
+  const handleRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await loadTransactions({ silent: true });
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [loadTransactions]);
 
   useEffect(() => {
     if (!filterSheetVisible) return undefined;
@@ -252,27 +346,42 @@ export default function TransactionsScreen() {
     router.setParams({ openNewType: undefined });
   }, [loadTransactions, openTransactionModal, requestedType, router]);
 
+  const categoryMap = useMemo(
+    () => new Map(filterOptions.categories.map((category) => [category.id, category])),
+    [filterOptions.categories]
+  );
+
+  const listItems = useMemo<TransactionListItem[]>(
+    () => [
+      ...transactions,
+      ...cardTransactions.map((ct) =>
+        cardTransactionToListItem(
+          ct,
+          cardAccountMap[ct.credit_card_id] ?? null,
+          invoiceStatusMap[ct.invoice_id] ?? null
+        )
+      ),
+    ],
+    [cardAccountMap, cardTransactions, invoiceStatusMap, transactions]
+  );
+
   const monthlyTotals = useMemo(() => {
-    const income = transactions.reduce(
-      (total, transaction) =>
-        transaction.type === 'income' && !transaction.is_ignored
-          ? total + Math.abs(transaction.amount)
-          : total,
-      0
-    );
-    const expenses = transactions.reduce(
-      (total, transaction) =>
-        transaction.type === 'expense' && !transaction.is_ignored
-          ? total + Math.abs(transaction.amount)
-          : total,
-      0
-    );
+    // Mesmo critério da Home (getMonthlyTotals): apenas lançamentos de conta efetivados.
+    // Compras no cartão não entram aqui: elas viram despesa quando a fatura é paga
+    // (lançamento "Pagamento fatura"), então somá-las duplicaria o gasto.
+    let income = 0;
+    let expenses = 0;
+    for (const transaction of transactions) {
+      if (!transaction.is_paid) continue;
+      if (transaction.type === 'income') income += Math.abs(transaction.amount);
+      else if (transaction.type === 'expense') expenses += Math.abs(transaction.amount);
+    }
     return { income, expenses, balance: income - expenses };
   }, [transactions]);
 
   const filteredTransactions = useMemo(() => {
     const normalizedSearch = search.trim().toLocaleLowerCase('pt-BR');
-    return transactions
+    return listItems
       .filter((transaction) => {
       const matchesSearch = transaction.description
         .toLocaleLowerCase('pt-BR')
@@ -294,16 +403,16 @@ export default function TransactionsScreen() {
       return matchesSearch && matchesType && matchesStatus && matchesAccount && matchesCategory;
       })
       .sort((first, second) => {
-        if (sortFilter === 'date_asc') return first.date.localeCompare(second.date);
+        if (sortFilter === 'date_asc') return first.transaction_date.localeCompare(second.transaction_date);
         if (sortFilter === 'amount_desc') return Math.abs(second.amount) - Math.abs(first.amount);
         if (sortFilter === 'amount_asc') return Math.abs(first.amount) - Math.abs(second.amount);
-        return second.date.localeCompare(first.date);
+        return second.transaction_date.localeCompare(first.transaction_date);
       });
-  }, [accountFilter, activeTypeFilter, categoryFilter, search, sortFilter, statusFilter, transactions]);
+  }, [accountFilter, activeTypeFilter, categoryFilter, listItems, search, sortFilter, statusFilter]);
 
   const groupedTransactions = useMemo(() => {
-    return filteredTransactions.reduce<Record<string, Transaction[]>>((groups, transaction) => {
-      const dateKey = transaction.date.slice(0, 10);
+    return filteredTransactions.reduce<Record<string, TransactionListItem[]>>((groups, transaction) => {
+      const dateKey = transaction.transaction_date.slice(0, 10);
       groups[dateKey] = [...(groups[dateKey] ?? []), transaction];
       return groups;
     }, {});
@@ -316,50 +425,57 @@ export default function TransactionsScreen() {
     if (requestedMonth) router.setParams({ month: undefined });
   }
 
-  function openTransactionForEditing(transaction: Transaction) {
-    if (transaction.invoice_id) {
-      const cardTransaction =
-        cardTransactions.find(
-          (item) =>
-            item.invoice_id === transaction.invoice_id &&
-            item.description === transaction.description &&
-            Math.abs(item.amount - transaction.amount) < 0.001
-        ) ??
-        cardTransactions.find(
-          (item) =>
-            item.invoice_id === transaction.invoice_id &&
-            Math.abs(item.amount - transaction.amount) < 0.001
-        ) ??
-        (user?.id ? findCreditCardTransactionForTransaction(user.id, transaction) : null);
-      if (cardTransaction) {
-        openTransactionModal({
-          type: 'card_expense',
-          cardId: cardTransaction.credit_card_id,
-          cardTransaction,
-          onSaved: loadTransactions,
-        });
-        return;
-      }
-      Alert.alert('Compra no cartão', 'Não foi possível localizar os dados desta compra.');
+  function openTransactionForEditing(transaction: TransactionListItem) {
+    if (transaction.cardTransaction) {
+      openTransactionModal({
+        type: 'card_expense',
+        cardId: transaction.cardTransaction.credit_card_id,
+        cardTransaction: transaction.cardTransaction,
+        onSaved: loadTransactions,
+      });
       return;
     }
     openTransactionModal({ transaction, onSaved: loadTransactions });
   }
 
-  function handleTogglePaid(transaction: Transaction) {
-    if (transaction.invoice_id) return;
-    if (!user?.id) return;
+  async function handleTogglePaid(transaction: TransactionListItem) {
+    if (transaction.cardTransaction) return;
+    if (!user?.id || togglingId) return;
+    const nextPaid = !transaction.is_paid;
+    setTogglingId(transaction.id);
     try {
-      const updated = toggleTransactionPaidOffline(transaction.id, user.id);
+      await toggleTransactionPaid(transaction.id, user.id, nextPaid);
       setTransactions((current) =>
-        current.map((item) => (item.id === updated.id ? updated : item))
+        current.map((item) =>
+          item.id === transaction.id ? { ...item, is_paid: nextPaid } : item
+        )
       );
-      loadTransactions();
+      const targetAccount = filterOptions.accounts.find(
+        (account) => account.id === transaction.account_id
+      );
+      if (targetAccount?.include_in_total) {
+        const absAmount = Math.abs(transaction.amount);
+        const delta =
+          transaction.type === 'income'
+            ? nextPaid
+              ? absAmount
+              : -absAmount
+            : transaction.type === 'expense'
+              ? nextPaid
+                ? -absAmount
+                : absAmount
+              : 0;
+        if (delta !== 0) {
+          setCurrentBalance((previous) => previous + delta);
+        }
+      }
     } catch (error) {
       Alert.alert(
         'Não foi possível atualizar o status',
         error instanceof Error ? error.message : 'Tente novamente.'
       );
+    } finally {
+      setTogglingId(null);
     }
   }
 
@@ -387,6 +503,14 @@ export default function TransactionsScreen() {
         contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 16, paddingBottom: 112 }}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={() => void handleRefresh()}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
       >
         <View className="mb-4 flex-row items-center justify-between rounded-2xl bg-card-light p-3 dark:bg-card-dark">
           <Pressable
@@ -436,6 +560,9 @@ export default function TransactionsScreen() {
             >
               {formatCurrencyBRL(monthlyTotals.balance)}
             </Text>
+            <Text className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+              Apenas efetivados em conta
+            </Text>
           </View>
         </View>
         <View className="mb-4 flex-row gap-2">
@@ -450,6 +577,16 @@ export default function TransactionsScreen() {
               className="h-14 flex-1 px-3 text-base text-slate-900 dark:text-slate-100"
               returnKeyType="search"
             />
+            {search.length > 0 ? (
+              <Pressable
+                onPress={() => setSearch('')}
+                accessibilityRole="button"
+                accessibilityLabel="Limpar busca"
+                className="p-2"
+              >
+                <X size={18} color={colors.textMuted} />
+              </Pressable>
+            ) : null}
           </View>
           <Pressable
             onPress={() => setFilterSheetVisible(true)}
@@ -539,7 +676,7 @@ export default function TransactionsScreen() {
         ) : loadError ? (
           <View className="rounded-2xl bg-card-light px-5 py-8 dark:bg-card-dark">
             <Text className="text-center text-sm font-medium text-expense">{loadError}</Text>
-            <Pressable onPress={loadTransactions} className="mt-4 items-center">
+            <Pressable onPress={() => void loadTransactions()} className="mt-4 items-center">
               <Text className="text-sm font-bold text-primary dark:text-primary-light">Tentar novamente</Text>
             </Pressable>
           </View>
@@ -550,7 +687,7 @@ export default function TransactionsScreen() {
               Nenhuma transação encontrada
             </Text>
             <Text className="mt-1 text-center text-xs leading-5 text-slate-500 dark:text-slate-400">
-              {transactions.length === 0
+              {listItems.length === 0
                 ? 'Seus lançamentos deste mês aparecerão aqui.'
                 : 'Tente ajustar a busca ou os filtros selecionados.'}
             </Text>
@@ -577,13 +714,17 @@ export default function TransactionsScreen() {
                       : transaction.type === 'expense'
                         ? 'text-expense'
                         : 'text-slate-800 dark:text-slate-200';
-                  const cardItem = transaction.invoice_id
-                    ? cardTransactions.find(
-                        (item) =>
-                          item.invoice_id === transaction.invoice_id &&
-                          Math.abs(item.amount - transaction.amount) < 0.001
-                      )
+                  const cardItem = transaction.cardTransaction;
+                  const category = transaction.category_id
+                    ? categoryMap.get(transaction.category_id)
                     : undefined;
+                  const CategoryIcon =
+                    category && transaction.type !== 'transfer'
+                      ? getCategoryIcon(category.icon)
+                      : null;
+                  const hasInstallments =
+                    Boolean(transaction.installment_total && transaction.installment_total > 1) &&
+                    Boolean(transaction.installment_number);
                   return (
                     <Animated.View key={transaction.id} layout={LinearTransition.springify()}>
                     <Pressable
@@ -592,8 +733,18 @@ export default function TransactionsScreen() {
                         index < items.length - 1 ? 'border-b border-slate-100 dark:border-slate-700' : ''
                       }`}
                     >
-                      <View className="mr-3 h-11 w-11 items-center justify-center rounded-full bg-background-light dark:bg-background-dark">
-                        {transaction.type === 'income' ? (
+                      <View
+                        className="mr-3 h-11 w-11 items-center justify-center rounded-full"
+                        style={{
+                          backgroundColor:
+                            CategoryIcon && category
+                              ? `${category.color}20`
+                              : colors.background,
+                        }}
+                      >
+                        {CategoryIcon && category ? (
+                          React.createElement(CategoryIcon, { size: 20, color: category.color })
+                        ) : transaction.type === 'income' ? (
                           <ArrowUpCircle size={21} color={colors.income} />
                         ) : transaction.type === 'expense' ? (
                           <ArrowDownCircle size={21} color={colors.expense} />
@@ -602,38 +753,63 @@ export default function TransactionsScreen() {
                         )}
                       </View>
                       <View className="flex-1 pr-2">
-                        <Text
-                          className="text-base font-semibold text-slate-900 dark:text-slate-100"
-                          numberOfLines={1}
-                        >
-                          {transaction.description}
-                        </Text>
+                        <View className="flex-row items-center gap-1.5">
+                          <Text
+                            className="flex-shrink text-base font-semibold text-slate-900 dark:text-slate-100"
+                            numberOfLines={1}
+                          >
+                            {transaction.description}
+                          </Text>
+                          {hasInstallments ? (
+                            <View
+                              className="rounded-full px-2 py-0.5"
+                              style={{ backgroundColor: `${colors.primary}15` }}
+                            >
+                              <Text
+                                className="text-[10px] font-bold"
+                                style={{ color: colors.primary }}
+                              >
+                                {transaction.installment_number}/{transaction.installment_total}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
                         <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                           {getTransactionTypeLabel(transaction.type)}
-                          {transaction.category_id
-                            ? ` · ${filterOptions.categories.find((category) => category.id === transaction.category_id)?.name ?? ''}`
-                            : ''}
+                          {category ? ` · ${category.name}` : ''}
                         </Text>
                       </View>
                       <View className="items-end gap-1">
                         <Text className={`text-base font-extrabold ${amountColor}`} numberOfLines={1}>
                           {getTransactionAmount(transaction)}
                         </Text>
-                        {transaction.invoice_id ? (
+                        {cardItem ? (
                           <View className="flex-row items-center gap-1.5">
-                            <CreditCard size={13} color={colors.primary} />
+                            <CreditCard
+                              size={13}
+                              color={transaction.is_paid ? colors.income : colors.primary}
+                            />
                             <Text
-                              className="text-xs font-semibold text-primary dark:text-primary-light"
+                              className="text-xs font-semibold"
+                              style={{
+                                color: transaction.is_paid ? colors.income : colors.primary,
+                              }}
                               numberOfLines={1}
                             >
-                              {cardItem?.cardName ? `${cardItem.cardName} · Fatura` : 'Na fatura'}
+                              {cardItem.card_name
+                                ? `${cardItem.card_name} · ${
+                                    transaction.is_paid ? 'Fatura paga' : 'Fatura em aberto'
+                                  }`
+                                : transaction.is_paid
+                                  ? 'Fatura paga'
+                                  : 'Fatura em aberto'}
                             </Text>
                           </View>
                         ) : (
                           <Pressable
                             onPress={(event) => {
                               event.stopPropagation();
-                              handleTogglePaid(transaction);
+                              void handleTogglePaid(transaction);
                             }}
                             accessibilityLabel={
                               transaction.is_paid
@@ -770,144 +946,152 @@ function TransactionFilterSheet({
   onClose: () => void;
 }) {
   return (
-    <View style={[StyleSheet.absoluteFill, { zIndex: 50, elevation: 50 }]}>
-      <Pressable
-        onPress={onClose}
-        accessibilityLabel="Fechar filtros"
-        style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.55)' }]}
-      />
-      <View className="flex-1 justify-end">
-        <Animated.View
-          entering={SlideInDown.duration(220)}
-          className="max-h-[88%] rounded-t-[28px] px-5 pt-4"
-          style={{ backgroundColor: colors.background }}
-        >
-          <View className="mb-3 flex-row items-center justify-between">
-            <View>
-              <Text className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
-                Filtros
-              </Text>
-              <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Refine as movimentações exibidas
-              </Text>
-            </View>
-            <Pressable onPress={onClose} accessibilityLabel="Fechar filtros" className="px-2 py-2">
-              <Text className="text-sm font-bold" style={{ color: colors.primary }}>Fechar</Text>
-            </Pressable>
-          </View>
-          {error ? <Text className="mb-2 text-xs text-expense">{error}</Text> : null}
-          <ScrollView
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={{ paddingBottom: 16 }}
+    <Modal
+      visible
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
+      <View style={StyleSheet.absoluteFill}>
+        <Pressable
+          onPress={onClose}
+          accessibilityLabel="Fechar filtros"
+          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.55)' }]}
+        />
+        <View className="flex-1 justify-end">
+          <Animated.View
+            entering={SlideInDown.duration(220)}
+            className="max-h-[88%] rounded-t-[28px] px-5 pt-4"
+            style={{ backgroundColor: colors.background }}
           >
-            <Text className="mb-2 mt-2 text-sm font-bold text-slate-900 dark:text-slate-100">
-              Status
-            </Text>
-            <View className="mb-4 flex-row gap-2">
-              {STATUS_FILTERS.map((value) => {
-                const selected = status === value;
-                const label =
-                  value === 'all' ? 'Todos' : value === 'paid' ? 'Pagos' : 'Pendentes';
-                return (
-                  <Pressable
-                    key={value}
-                    onPress={() => onSelectStatus(value)}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected }}
-                    className="flex-1 items-center rounded-full border px-2 py-3"
-                    style={{
-                      borderColor: selected ? colors.primary : colors.border,
-                      backgroundColor: selected ? `${colors.primary}12` : colors.card,
-                    }}
-                  >
-                    <Text
-                      className="text-xs font-bold"
-                      style={{ color: selected ? colors.primary : colors.text }}
-                    >
-                      {label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+            <View className="mb-3 flex-row items-center justify-between">
+              <View>
+                <Text className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
+                  Filtros
+                </Text>
+                <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Refine as movimentações exibidas
+                </Text>
+              </View>
+              <Pressable onPress={onClose} accessibilityLabel="Fechar filtros" className="px-2 py-2">
+                <Text className="text-sm font-bold" style={{ color: colors.primary }}>Fechar</Text>
+              </Pressable>
             </View>
-
-            <Text className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
-              Conta
-            </Text>
-            <FilterOptionRow
-              label="Todas as contas"
-              selected={selectedAccount === null}
-              onPress={() => onSelectAccount(null)}
-              colors={colors}
-            />
-            {accounts.map((account) => (
-              <FilterOptionRow
-                key={account.id}
-                label={account.name}
-                selected={selectedAccount === account.id}
-                onPress={() => onSelectAccount(account.id)}
-                colors={colors}
-              />
-            ))}
-
-            <Text className="mb-2 mt-4 text-sm font-bold text-slate-900 dark:text-slate-100">
-              Categoria
-            </Text>
-            <FilterOptionRow
-              label="Todas as categorias"
-              selected={selectedCategory === null}
-              onPress={() => onSelectCategory(null)}
-              colors={colors}
-            />
-            <FilterOptionRow
-              label="Sem categoria"
-              selected={selectedCategory === '__none__'}
-              onPress={() => onSelectCategory('__none__')}
-              colors={colors}
-            />
-            {categories.map((category) => (
-              <FilterOptionRow
-                key={category.id}
-                label={category.name}
-                selected={selectedCategory === category.id}
-                onPress={() => onSelectCategory(category.id)}
-                colors={colors}
-                color={category.color}
-              />
-            ))}
-
-            <Text className="mb-2 mt-4 text-sm font-bold text-slate-900 dark:text-slate-100">
-              Ordenar por
-            </Text>
-            {SORT_FILTERS.map((option) => (
-              <FilterOptionRow
-                key={option.value}
-                label={option.label}
-                selected={sort === option.value}
-                onPress={() => onSelectSort(option.value)}
-                colors={colors}
-              />
-            ))}
-          </ScrollView>
-          <View className="flex-row gap-3 border-t py-3" style={{ borderColor: colors.border }}>
-            <Pressable
-              onPress={onReset}
-              className="flex-1 items-center rounded-xl border py-3"
-              style={{ borderColor: colors.border }}
+            {error ? <Text className="mb-2 text-xs text-expense">{error}</Text> : null}
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={{ paddingBottom: 16 }}
             >
-              <Text className="text-sm font-bold text-slate-600 dark:text-slate-300">Limpar</Text>
-            </Pressable>
-            <Pressable
-              onPress={onClose}
-              className="flex-1 items-center rounded-xl py-3"
-              style={{ backgroundColor: colors.primary }}
-            >
-              <Text className="text-sm font-bold text-white">Aplicar filtros</Text>
-            </Pressable>
-          </View>
-        </Animated.View>
+              <Text className="mb-2 mt-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+                Status
+              </Text>
+              <View className="mb-4 flex-row gap-2">
+                {STATUS_FILTERS.map((value) => {
+                  const selected = status === value;
+                  const label =
+                    value === 'all' ? 'Todos' : value === 'paid' ? 'Pagos' : 'Pendentes';
+                  return (
+                    <Pressable
+                      key={value}
+                      onPress={() => onSelectStatus(value)}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      className="flex-1 items-center rounded-full border px-2 py-3"
+                      style={{
+                        borderColor: selected ? colors.primary : colors.border,
+                        backgroundColor: selected ? `${colors.primary}12` : colors.card,
+                      }}
+                    >
+                      <Text
+                        className="text-xs font-bold"
+                        style={{ color: selected ? colors.primary : colors.text }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+                Conta
+              </Text>
+              <FilterOptionRow
+                label="Todas as contas"
+                selected={selectedAccount === null}
+                onPress={() => onSelectAccount(null)}
+                colors={colors}
+              />
+              {accounts.map((account) => (
+                <FilterOptionRow
+                  key={account.id}
+                  label={account.name}
+                  selected={selectedAccount === account.id}
+                  onPress={() => onSelectAccount(account.id)}
+                  colors={colors}
+                />
+              ))}
+
+              <Text className="mb-2 mt-4 text-sm font-bold text-slate-900 dark:text-slate-100">
+                Categoria
+              </Text>
+              <FilterOptionRow
+                label="Todas as categorias"
+                selected={selectedCategory === null}
+                onPress={() => onSelectCategory(null)}
+                colors={colors}
+              />
+              <FilterOptionRow
+                label="Sem categoria"
+                selected={selectedCategory === '__none__'}
+                onPress={() => onSelectCategory('__none__')}
+                colors={colors}
+              />
+              {categories.map((category) => (
+                <FilterOptionRow
+                  key={category.id}
+                  label={category.name}
+                  selected={selectedCategory === category.id}
+                  onPress={() => onSelectCategory(category.id)}
+                  colors={colors}
+                  color={category.color}
+                />
+              ))}
+
+              <Text className="mb-2 mt-4 text-sm font-bold text-slate-900 dark:text-slate-100">
+                Ordenar por
+              </Text>
+              {SORT_FILTERS.map((option) => (
+                <FilterOptionRow
+                  key={option.value}
+                  label={option.label}
+                  selected={sort === option.value}
+                  onPress={() => onSelectSort(option.value)}
+                  colors={colors}
+                />
+              ))}
+            </ScrollView>
+            <View className="flex-row gap-3 border-t py-3" style={{ borderColor: colors.border }}>
+              <Pressable
+                onPress={onReset}
+                className="flex-1 items-center rounded-xl border py-3"
+                style={{ borderColor: colors.border }}
+              >
+                <Text className="text-sm font-bold text-slate-600 dark:text-slate-300">Limpar</Text>
+              </Pressable>
+              <Pressable
+                onPress={onClose}
+                className="flex-1 items-center rounded-xl py-3"
+                style={{ backgroundColor: colors.primary }}
+              >
+                <Text className="text-sm font-bold text-white">Aplicar filtros</Text>
+              </Pressable>
+            </View>
+          </Animated.View>
+        </View>
       </View>
-    </View>
+    </Modal>
   );
 }
 

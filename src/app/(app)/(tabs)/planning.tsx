@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import {
   ActivityIndicator,
   Alert,
   BackHandler,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -11,6 +13,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import * as Haptics from 'expo-haptics';
 import Animated, {
   FadeInDown,
   SlideInLeft,
@@ -34,48 +37,65 @@ import {
   Target,
   Trash2,
 } from 'lucide-react-native';
+import { supabase } from '@/services/supabase';
 import {
-  copyPreviousMonthBudgetsOffline,
-  copyBudgetMonthOffline,
-  deleteBudgetOffline,
-  deleteBudgetMonthOffline,
-  getCategoriesByUser,
+  copyBudgetMonth,
+  copyPreviousMonthBudgets,
+  createCategory,
+  deleteBudget,
+  deleteBudgetMonth,
+  fetchAllPaginated,
   getBudgetMonthsByUser,
-  getLocalProfile,
+  getCategoriesByUser,
   getMonthlyBudgetTotal,
   getMonthlyBudgetsWithProgress,
   getPlanningSpendingGoal,
+  getProfile,
+  getCreditCardTransactionsByMonth,
   getTransactionsByMonth,
-  updatePlanningCreditCardModeOffline,
-  updatePlanningSpendingGoalOffline,
-  upsertBudgetOffline,
-  upsertMonthlyBudgetTotalOffline,
-  type BudgetCreditCardMode,
-  type BudgetMonthSummary,
-  type BudgetCategoryProgress,
-  type MonthlyBudgetsWithProgress,
-} from '@/database/sqlite';
+  updatePlanningCreditCardMode,
+  updatePlanningSpendingGoal,
+  upsertBudget,
+  type EnrichedCreditCardTransaction,
+} from '@/services/supabaseRepository';
 import {
   CalculatorAmountField,
   CalculatorScrollView,
+  CustomCalculatorKeyboard,
 } from '@/components/common/CustomCalculatorKeyboard';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type {
   Category,
-  PlanningSpendingGoal,
-  SpendingGoalFrequency,
+  PlanningCreditCardMode,
   Transaction,
 } from '@/types/database';
 import { getCategoryIcon } from '@/constants/categoryIcons';
 import {
+  buildBudgetProgress,
+  type BudgetCategoryProgress,
+  type MonthlyBudgetsWithProgress,
+} from '@/utils/budgetProgress';
+import {
   buildMonthlyCalendarWeeks,
   calculateSpendingGoalAllowance,
+  type SpendingGoalFrequency,
 } from '@/utils/planningSpendingGoal';
 import {
   numberToCurrencyMaskBRL,
   parseCurrencyMaskBRL,
 } from '@/utils/currencyMask';
+
+type BudgetCreditCardMode = PlanningCreditCardMode;
+
+interface BudgetMonthSummary {
+  referenceMonth: string;
+}
+
+interface PlanningSpendingGoalView {
+  frequency: SpendingGoalFrequency;
+  target_category_id: string | null;
+}
 
 const EMPTY_PROGRESS: MonthlyBudgetsWithProgress = {
   budgets: [],
@@ -111,8 +131,8 @@ function formatCurrencyBRL(value: number): string {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
-function getStoredCcMode(mode: 'purchase_date' | 'due_date'): BudgetCreditCardMode {
-  return mode === 'purchase_date' ? 'purchase_date' : 'invoice_date';
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
 }
 
 export default function PlanningScreen() {
@@ -136,47 +156,133 @@ export default function PlanningScreen() {
   const [editingBudget, setEditingBudget] = useState<BudgetCategoryProgress | null>(null);
   const [editorVisible, setEditorVisible] = useState(false);
   const [copyPickerVisible, setCopyPickerVisible] = useState(false);
-  const [spendingGoal, setSpendingGoal] = useState<PlanningSpendingGoal | null>(null);
+  const [spendingGoal, setSpendingGoal] = useState<PlanningSpendingGoalView | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const loadSeqRef = useRef(0);
   const [monthlyTransactions, setMonthlyTransactions] = useState<Transaction[]>([]);
+  const [monthlyCardTransactions, setMonthlyCardTransactions] = useState<
+    EnrichedCreditCardTransaction[]
+  >([]);
 
   const yearMonth = useMemo(() => getYearMonth(selectedDate), [selectedDate]);
 
-  const loadPlanning = useCallback(() => {
-    if (!userId) {
-      setProgress(EMPTY_PROGRESS);
-      setCategories([]);
-      setPlannedMonths([]);
-      setMonthlyTotal(null);
-      setSpendingGoal(null);
-      setMonthlyTransactions([]);
-      setIsLoading(false);
-      return;
-    }
-    setIsLoading(true);
-    setLoadError(null);
-    try {
-      const profile = getLocalProfile(userId);
-      const mode = getStoredCcMode(profile?.planning_cc_mode ?? 'due_date');
-      setCcMode(mode);
-      setCategories(getCategoriesByUser(userId, 'expense'));
-      setPlannedMonths(getBudgetMonthsByUser(userId));
-      setMonthlyTotal(getMonthlyBudgetTotal(userId, yearMonth));
-      setProgress(getMonthlyBudgetsWithProgress(userId, yearMonth, mode));
-      setSpendingGoal(getPlanningSpendingGoal(userId));
-      setMonthlyTransactions(getTransactionsByMonth(userId, yearMonth, null));
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : 'Não foi possível carregar o planejamento.');
-      setProgress(EMPTY_PROGRESS);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [userId, yearMonth]);
+  const loadPlanning = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const seq = ++loadSeqRef.current;
+      if (!userId) {
+        setProgress(EMPTY_PROGRESS);
+        setCategories([]);
+        setPlannedMonths([]);
+        setMonthlyTotal(null);
+        setSpendingGoal(null);
+        setMonthlyTransactions([]);
+        setMonthlyCardTransactions([]);
+        setIsLoading(false);
+        return;
+      }
+      if (!options?.silent) setIsLoading(true);
+      setLoadError(null);
+      try {
+        const profile = await getProfile(userId);
+        const mode: BudgetCreditCardMode =
+          profile?.planning_cc_mode === 'purchase_date' ? 'purchase_date' : 'invoice_date';
+        const referenceMonth = `${yearMonth}-01`;
+
+        const fetchCardTransactionsForMode = async (): Promise<
+          EnrichedCreditCardTransaction[]
+        > => {
+          if (mode === 'purchase_date') {
+            return getCreditCardTransactionsByMonth(userId, yearMonth);
+          }
+          const rows = await fetchAllPaginated<{
+            id: string;
+            user_id: string;
+            credit_card_id: string;
+            invoice_id: string;
+            category_id: string | null;
+            amount: number;
+            description: string;
+            notes: string | null;
+            purchase_date: string;
+            is_fixed: boolean;
+            installment_group_id: string | null;
+            installment_number: number;
+            installment_total: number;
+            created_at: string;
+            updated_at: string;
+          }>(
+            (from, to) =>
+              supabase
+                .from('credit_card_transactions')
+                .select(
+                  'id, user_id, credit_card_id, invoice_id, category_id, amount, description, notes, purchase_date, is_fixed, installment_group_id, installment_number, installment_total, created_at, updated_at, credit_card_invoices!inner(reference_month)'
+                )
+                .eq('user_id', userId)
+                .eq('credit_card_invoices.reference_month', referenceMonth)
+                .order('id', { ascending: true })
+                .range(from, to),
+            'loadPlanning.invoiceCardTransactions'
+          );
+          return rows.map((row) => ({
+            ...row,
+            invoice_reference_month: referenceMonth,
+          }));
+        };
+
+        const [
+          expenseCategories,
+          budgetMonths,
+          budgetTotal,
+          budgetItems,
+          goalConfig,
+          monthTransactions,
+          monthCardTransactions,
+        ] =
+          await Promise.all([
+            getCategoriesByUser(userId, 'expense'),
+            getBudgetMonthsByUser(userId),
+            getMonthlyBudgetTotal(userId, yearMonth),
+            getMonthlyBudgetsWithProgress(userId, yearMonth, mode),
+            getPlanningSpendingGoal(userId),
+            getTransactionsByMonth(userId, yearMonth),
+            fetchCardTransactionsForMode(),
+          ]);
+
+        if (seq !== loadSeqRef.current) return;
+
+        setCcMode(mode);
+        setCategories(expenseCategories);
+        setPlannedMonths(budgetMonths.map((referenceMonth) => ({ referenceMonth })));
+        setMonthlyTotal(budgetTotal > 0 ? budgetTotal : null);
+        setMonthlyTransactions(monthTransactions);
+        setMonthlyCardTransactions(monthCardTransactions);
+        setProgress(buildBudgetProgress(budgetItems, monthTransactions, yearMonth));
+        setSpendingGoal({
+          frequency: goalConfig.frequency,
+          target_category_id: goalConfig.targetCategoryId,
+        });
+      } catch (error) {
+        if (seq !== loadSeqRef.current) return;
+        const message = errorMessage(error, 'Não foi possível carregar o planejamento.');
+        setLoadError(message);
+        setProgress(EMPTY_PROGRESS);
+        Alert.alert('Erro ao carregar planejamento', message);
+      } finally {
+        if (seq === loadSeqRef.current) setIsLoading(false);
+      }
+    },
+    [userId, yearMonth]
+  );
 
   useFocusEffect(
     useCallback(() => {
-      loadPlanning();
+      void loadPlanning();
     }, [loadPlanning])
   );
+
+  useOnDataChangedWhenFocused(() => {
+    void loadPlanning();
+  });
 
   useEffect(() => {
     if (!menuVisible && !editorVisible && !copyPickerVisible) return;
@@ -225,23 +331,48 @@ export default function PlanningScreen() {
     spendingGoalSpent,
     spendingGoalFrequency
   );
+  const daysInSelectedMonth = useMemo(() => {
+    const [y, m] = yearMonth.split('-').map(Number);
+    return new Date(y, m, 0).getDate();
+  }, [yearMonth]);
   const dailyExpensesMap = useMemo(() => {
     const map: Record<string, number> = {};
     for (const transaction of monthlyTransactions) {
-      if (
-        transaction.type !== 'expense' ||
-        transaction.is_ignored ||
-        transaction.sync_status === 'deleted'
-      ) continue;
+      if (transaction.type !== 'expense') continue;
       if (
         spendingGoal?.target_category_id &&
         transaction.category_id !== spendingGoal.target_category_id
       ) continue;
-      const day = transaction.date.slice(8, 10);
+      const day = transaction.transaction_date.slice(8, 10);
       map[day] = (map[day] ?? 0) + Math.abs(transaction.amount);
     }
+    // Compras no cartão seguem o mesmo critério configurado (data da fatura vs data da compra).
+    for (const item of monthlyCardTransactions) {
+      if (
+        spendingGoal?.target_category_id &&
+        item.category_id !== spendingGoal.target_category_id
+      ) continue;
+      if (ccMode === 'invoice_date') {
+        if (
+          item.invoice_reference_month &&
+          item.invoice_reference_month.slice(0, 7) !== yearMonth
+        ) continue;
+      } else if (item.purchase_date.slice(0, 7) !== yearMonth) {
+        continue;
+      }
+      const rawDay = Number(item.purchase_date.slice(8, 10)) || 1;
+      const day = String(Math.min(Math.max(rawDay, 1), daysInSelectedMonth)).padStart(2, '0');
+      map[day] = (map[day] ?? 0) + Number(item.amount ?? 0);
+    }
     return map;
-  }, [monthlyTransactions, spendingGoal?.target_category_id]);
+  }, [
+    ccMode,
+    daysInSelectedMonth,
+    monthlyCardTransactions,
+    monthlyTransactions,
+    spendingGoal?.target_category_id,
+    yearMonth,
+  ]);
   const calendarWeeks = useMemo(
     () =>
       buildMonthlyCalendarWeeks(
@@ -258,12 +389,13 @@ export default function PlanningScreen() {
     setSelectedDate((current) => new Date(current.getFullYear(), current.getMonth() + offset, 1));
   }
 
-  function handleCopyMonth(sourceMonth: string) {
-    if (!userId) return;
+  async function handleCopyMonth(sourceMonth: string) {
+    if (!userId || isSubmitting) return;
+    setIsSubmitting(true);
     try {
-      const copiedCount = copyBudgetMonthOffline(userId, sourceMonth, yearMonth);
+      const copiedCount = await copyBudgetMonth(userId, sourceMonth, yearMonth);
       setCopyPickerVisible(false);
-      loadPlanning();
+      await loadPlanning({ silent: true });
       Alert.alert(
         copiedCount > 0 ? 'Planejamento copiado' : 'Planejamento atualizado',
         copiedCount > 0
@@ -273,36 +405,85 @@ export default function PlanningScreen() {
     } catch (error) {
       Alert.alert(
         'Não foi possível copiar o planejamento',
-        error instanceof Error ? error.message : 'Tente novamente.'
+        errorMessage(error, 'Tente novamente.')
       );
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
-  function handleCompleteWizard(totalAmount: number, allocations: Record<string, number>): boolean {
-    if (!userId) return false;
+  async function handleCompleteWizard(
+    totalAmount: number,
+    allocations: Record<string, number>
+  ): Promise<boolean> {
+    if (!userId || isSubmitting) return false;
+    const allocatedEntries = Object.entries(allocations).filter(([, amount]) => amount > 0);
+    const allocated = allocatedEntries.reduce((total, [, amount]) => total + amount, 0);
+    if (allocated > totalAmount) {
+      Alert.alert(
+        'Distribuição acima do total',
+        'Reduza os valores distribuídos ou aumente o orçamento total.'
+      );
+      return false;
+    }
+
+    setIsSubmitting(true);
     try {
-      const allocated = Object.values(allocations).reduce((total, amount) => total + amount, 0);
-      if (allocated > totalAmount) {
+      const mergedAllocations = new Map<string, number>(allocatedEntries);
+      const remainder = Number((totalAmount - allocated).toFixed(2));
+
+      // Garante que a sobra sem categoria não seja descartada e preserve o totalLimit planejado.
+      if (remainder > 0) {
+        const existingOther = categories.find((cat) => {
+          const normalized = cat.name.trim().toLowerCase();
+          return (
+            normalized === 'outros' ||
+            normalized === 'geral' ||
+            normalized === 'outros / geral' ||
+            normalized === 'outras despesas'
+          );
+        });
+        const otherCategory =
+          existingOther ??
+          (await createCategory({
+            userId,
+            name: 'Outros',
+            type: 'expense',
+            color: '#64748B',
+            icon: 'Tag',
+          }));
+        mergedAllocations.set(
+          otherCategory.id,
+          Number(((mergedAllocations.get(otherCategory.id) ?? 0) + remainder).toFixed(2))
+        );
+      }
+
+      if (mergedAllocations.size === 0) {
         Alert.alert(
-          'Distribuição acima do total',
-          'Reduza os valores distribuídos ou aumente o orçamento total.'
+          'Distribua o orçamento',
+          'Defina um limite para pelo menos uma categoria para concluir o planejamento.'
         );
         return false;
       }
-      upsertMonthlyBudgetTotalOffline(userId, yearMonth, totalAmount);
-      Object.entries(allocations).forEach(([categoryId, amount]) => {
-        if (amount > 0) {
-          upsertBudgetOffline({ userId, categoryId, month: yearMonth, limitAmount: amount });
-        }
-      });
-      loadPlanning();
+
+      for (const [categoryId, amount] of mergedAllocations.entries()) {
+        await upsertBudget({
+          userId,
+          categoryId,
+          referenceMonth: yearMonth,
+          plannedAmount: amount,
+        });
+      }
+      await loadPlanning({ silent: true });
       return true;
     } catch (error) {
       Alert.alert(
         'Não foi possível concluir o planejamento',
-        error instanceof Error ? error.message : 'Tente novamente.'
+        errorMessage(error, 'Tente novamente.')
       );
       return false;
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
@@ -317,35 +498,50 @@ export default function PlanningScreen() {
     setEditorVisible(true);
   }
 
-  function handleModeChange(mode: BudgetCreditCardMode) {
-    if (!userId) return;
+  async function handleModeChange(mode: BudgetCreditCardMode) {
+    if (!userId || isSubmitting) return;
+    setIsSubmitting(true);
     try {
-      updatePlanningCreditCardModeOffline(userId, mode);
+      await updatePlanningCreditCardMode(userId, mode);
       setCcMode(mode);
       setMenuVisible(false);
-      setProgress(getMonthlyBudgetsWithProgress(userId, yearMonth, mode));
+      await loadPlanning({ silent: true });
     } catch (error) {
       Alert.alert(
         'Não foi possível atualizar a configuração',
-        error instanceof Error ? error.message : 'Tente novamente.'
+        errorMessage(error, 'Tente novamente.')
       );
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
-  function handleSpendingGoalChange(
+  async function handleSpendingGoalChange(
     frequency: SpendingGoalFrequency,
     targetCategoryId: string | null
   ) {
-    if (!userId) return;
+    if (!userId || isSubmitting) return;
+    const previous = spendingGoal;
+    setSpendingGoal({ frequency, target_category_id: targetCategoryId });
+    setIsSubmitting(true);
     try {
-      setSpendingGoal(
-        updatePlanningSpendingGoalOffline({ userId, frequency, targetCategoryId })
-      );
+      const saved = await updatePlanningSpendingGoal({
+        userId,
+        frequency,
+        targetCategoryId,
+      });
+      setSpendingGoal({
+        frequency: saved.frequency,
+        target_category_id: saved.targetCategoryId,
+      });
     } catch (error) {
+      setSpendingGoal(previous);
       Alert.alert(
         'Não foi possível salvar a meta de gastos',
-        error instanceof Error ? error.message : 'Tente novamente.'
+        errorMessage(error, 'Tente novamente.')
       );
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
@@ -361,16 +557,19 @@ export default function PlanningScreen() {
         {
           text: 'Excluir',
           style: 'destructive',
-          onPress: () => {
+          onPress: async () => {
+            setIsSubmitting(true);
             try {
-              deleteBudgetMonthOffline(userId, targetMonth);
+              await deleteBudgetMonth(userId, targetMonth);
               setMenuVisible(false);
-              loadPlanning();
+              await loadPlanning({ silent: true });
             } catch (error) {
               Alert.alert(
                 'Não foi possível excluir o planejamento',
-                error instanceof Error ? error.message : 'Tente novamente.'
+                errorMessage(error, 'Tente novamente.')
               );
+            } finally {
+              setIsSubmitting(false);
             }
           },
         },
@@ -378,12 +577,13 @@ export default function PlanningScreen() {
     );
   }
 
-  function handleCopyPreviousMonth() {
-    if (!userId) return;
+  async function handleCopyPreviousMonth() {
+    if (!userId || isSubmitting) return;
+    setIsSubmitting(true);
     try {
-      const copiedCount = copyPreviousMonthBudgetsOffline(userId, yearMonth);
+      const copiedCount = await copyPreviousMonthBudgets(userId, yearMonth);
       setMenuVisible(false);
-      loadPlanning();
+      await loadPlanning({ silent: true });
       Alert.alert(
         copiedCount > 0 ? 'Planejamento copiado' : 'Nada para copiar',
         copiedCount > 0
@@ -393,16 +593,23 @@ export default function PlanningScreen() {
     } catch (error) {
       Alert.alert(
         'Não foi possível copiar o planejamento',
-        error instanceof Error ? error.message : 'Tente novamente.'
+        errorMessage(error, 'Tente novamente.')
       );
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
-  function handleSaveBudget(categoryId: string, limitAmount: number) {
+  async function handleSaveBudget(categoryId: string, limitAmount: number) {
     if (!userId) throw new Error('Usuário não identificado.');
-    upsertBudgetOffline({ userId, categoryId, month: yearMonth, limitAmount });
+    await upsertBudget({
+      userId,
+      categoryId,
+      referenceMonth: yearMonth,
+      plannedAmount: limitAmount,
+    });
     setEditorVisible(false);
-    loadPlanning();
+    await loadPlanning({ silent: true });
   }
 
   function handleDeleteBudget() {
@@ -415,16 +622,19 @@ export default function PlanningScreen() {
         {
           text: 'Remover',
           style: 'destructive',
-          onPress: () => {
+          onPress: async () => {
+            setIsSubmitting(true);
             try {
-              deleteBudgetOffline(editingBudget.budget.id, userId);
+              await deleteBudget(editingBudget.budget.id, userId);
               setEditorVisible(false);
-              loadPlanning();
+              await loadPlanning({ silent: true });
             } catch (error) {
               Alert.alert(
                 'Não foi possível remover o orçamento',
-                error instanceof Error ? error.message : 'Tente novamente.'
+                errorMessage(error, 'Tente novamente.')
               );
+            } finally {
+              setIsSubmitting(false);
             }
           },
         },
@@ -482,7 +692,7 @@ export default function PlanningScreen() {
           ) : loadError ? (
             <View className="items-center rounded-3xl bg-card-light px-5 py-9 dark:bg-card-dark">
               <Text className="text-center text-sm font-medium text-expense">{loadError}</Text>
-              <Pressable onPress={loadPlanning} className="mt-4 rounded-full bg-primary/10 px-4 py-2">
+              <Pressable onPress={() => void loadPlanning()} className="mt-4 rounded-full bg-primary/10 px-4 py-2">
                 <Text className="text-sm font-bold text-primary dark:text-primary-light">Tentar novamente</Text>
               </Pressable>
             </View>
@@ -641,7 +851,7 @@ export default function PlanningScreen() {
                   contentContainerStyle={{ gap: 8, paddingRight: 4 }}
                 >
                   <Pressable
-                    onPress={() => handleSpendingGoalChange(spendingGoalFrequency, null)}
+                    onPress={() => void handleSpendingGoalChange(spendingGoalFrequency, null)}
                     accessibilityRole="button"
                     accessibilityState={{ selected: !spendingGoal?.target_category_id }}
                     className={`rounded-full border px-3.5 py-2.5 ${
@@ -809,17 +1019,23 @@ export default function PlanningScreen() {
           )}
         </View>
 
-        {menuVisible ? (
-          <View style={[StyleSheet.absoluteFill, { zIndex: 40, elevation: 40 }]}>
+        <Modal
+          visible={menuVisible}
+          transparent
+          animationType="fade"
+          statusBarTranslucent
+          onRequestClose={() => setMenuVisible(false)}
+        >
+          <View style={StyleSheet.absoluteFill}>
             <Pressable
               onPress={() => setMenuVisible(false)}
               accessibilityLabel="Fechar opções"
-              style={[StyleSheet.absoluteFill, { backgroundColor: 'transparent' }]}
+              style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.2)' }]}
             />
             <View
               className="absolute rounded-2xl bg-card-light p-3 shadow-lg dark:bg-card-dark"
               style={{
-                top: 56,
+                top: Math.max(insets.top, 20) + 54,
                 right: 16,
                 width: 290,
                 borderWidth: 1,
@@ -827,7 +1043,7 @@ export default function PlanningScreen() {
               }}
             >
               <Pressable
-                onPress={handleCopyPreviousMonth}
+                onPress={() => void handleCopyPreviousMonth()}
                 className="rounded-xl px-3 py-3 active:bg-primary/10"
               >
                 <Text className="text-sm font-semibold text-slate-800 dark:text-slate-100">
@@ -853,17 +1069,17 @@ export default function PlanningScreen() {
                 label="Pela data da compra"
                 selected={ccMode === 'purchase_date'}
                 colors={colors}
-                onPress={() => handleModeChange('purchase_date')}
+                onPress={() => void handleModeChange('purchase_date')}
               />
               <ModeOption
                 label="Pela data da fatura"
                 selected={ccMode === 'invoice_date'}
                 colors={colors}
-                onPress={() => handleModeChange('invoice_date')}
+                onPress={() => void handleModeChange('invoice_date')}
               />
             </View>
           </View>
-        ) : null}
+        </Modal>
       </SafeAreaView>
 
       {editorVisible ? (
@@ -886,7 +1102,7 @@ export default function PlanningScreen() {
           targetMonth={yearMonth}
           colors={colors}
           onClose={() => setCopyPickerVisible(false)}
-          onSelect={handleCopyMonth}
+          onSelect={(month) => void handleCopyMonth(month)}
         />
       ) : null}
     </View>
@@ -906,9 +1122,10 @@ function PlanningWizard({
   plannedMonths: BudgetMonthSummary[];
   colors: ReturnType<typeof useAppTheme>['colors'];
   onOpenCopyMonthPicker: () => void;
-  onComplete: (totalAmount: number, allocations: Record<string, number>) => boolean;
+  onComplete: (totalAmount: number, allocations: Record<string, number>) => Promise<boolean>;
 }) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [isFinishing, setIsFinishing] = useState(false);
   const [direction, setDirection] = useState<'forward' | 'backward'>('forward');
   const [total, setTotal] = useState(numberToCurrencyMaskBRL(0));
   const [selectedCategoryIds, setSelectedCategoryIds] = useState<string[]>([]);
@@ -959,6 +1176,9 @@ function PlanningWizard({
   }
 
   function adjustAllocation(categoryId: string, delta: number) {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => undefined);
+    }
     const currentValue = numericAllocations[categoryId] ?? 0;
     setAllocations((current) => ({
       ...current,
@@ -966,7 +1186,8 @@ function PlanningWizard({
     }));
   }
 
-  function finish() {
+  async function finish() {
+    if (isFinishing) return;
     if (numericTotal <= 0) {
       Alert.alert('Orçamento inválido', 'Informe um valor total maior que zero.');
       return;
@@ -981,7 +1202,12 @@ function PlanningWizard({
     const values = Object.fromEntries(
       Object.entries(numericAllocations).filter(([, amount]) => amount > 0)
     );
-    if (onComplete(numericTotal, values)) moveTo(1);
+    setIsFinishing(true);
+    try {
+      if (await onComplete(numericTotal, values)) moveTo(1);
+    } finally {
+      setIsFinishing(false);
+    }
   }
 
   return (
@@ -1274,17 +1500,17 @@ function PlanningWizard({
             </Pressable>
           ) : (
             <Pressable
-              onPress={finish}
-              disabled={remaining < 0 || numericTotal <= 0}
+              onPress={() => void finish()}
+              disabled={remaining < 0 || numericTotal <= 0 || isFinishing}
               className="min-h-13 flex-1 flex-shrink items-center justify-center rounded-2xl bg-primary px-5 py-4"
-              style={{ opacity: remaining < 0 || numericTotal <= 0 ? 0.55 : 1 }}
+              style={{ opacity: remaining < 0 || numericTotal <= 0 || isFinishing ? 0.55 : 1 }}
             >
               <Text
                 numberOfLines={1}
                 adjustsFontSizeToFit
                 className="text-sm font-extrabold text-white"
               >
-                CONCLUIR
+                {isFinishing ? 'SALVANDO...' : 'CONCLUIR'}
               </Text>
             </Pressable>
           )}
@@ -1332,66 +1558,71 @@ function CopyMonthSheet({
   const [year, month] = targetMonth.split('-').map(Number);
   const previousMonth = getYearMonth(new Date(year, month - 2, 1));
   return (
-    <View style={[StyleSheet.absoluteFill, { zIndex: 60, elevation: 60 }]}>
-      <Pressable
-        onPress={onClose}
-        accessibilityLabel="Fechar seletor de mês"
-        style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.55)' }]}
-      />
-      <View className="flex-1 justify-end">
-        <Animated.View
-          entering={SlideInDown.duration(220)}
-          className="max-h-[78%] rounded-t-[28px] px-5 pb-6 pt-4"
-          style={{ backgroundColor: colors.background }}
-        >
-          <View className="mb-4 flex-row items-center justify-between">
-            <View>
-              <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
-                Copiar planejamento
-              </Text>
-              <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Escolha um mês já planejado
-              </Text>
+    <Modal
+      visible
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
+      <View style={StyleSheet.absoluteFill}>
+        <Pressable
+          onPress={onClose}
+          accessibilityLabel="Fechar seletor de mês"
+          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.55)' }]}
+        />
+        <View className="flex-1 justify-end">
+          <Animated.View
+            entering={SlideInDown.duration(220)}
+            className="max-h-[78%] rounded-t-[28px] px-5 pb-6 pt-4"
+            style={{ backgroundColor: colors.background }}
+          >
+            <View className="mb-4 flex-row items-center justify-between">
+              <View>
+                <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                  Copiar planejamento
+                </Text>
+                <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Escolha um mês já planejado
+                </Text>
+              </View>
+              <Pressable onPress={onClose} className="px-2 py-2">
+                <Text className="text-sm font-bold" style={{ color: colors.primary }}>Fechar</Text>
+              </Pressable>
             </View>
-            <Pressable onPress={onClose} className="px-2 py-2">
-              <Text className="text-sm font-bold" style={{ color: colors.primary }}>Fechar</Text>
-            </Pressable>
-          </View>
-          <ScrollView showsVerticalScrollIndicator={false}>
-            {months.map((item) => {
-              const [itemYear, itemMonth] = item.referenceMonth.split('-').map(Number);
-              const label = `${MONTH_NAMES_PT[itemMonth - 1]} ${itemYear}`;
-              const isPrevious = item.referenceMonth === previousMonth;
-              return (
-                <Pressable
-                  key={item.referenceMonth}
-                  onPress={() => onSelect(item.referenceMonth)}
-                  accessibilityRole="button"
-                  className="mb-2 min-h-14 flex-row items-center rounded-2xl border px-4"
-                  style={{ borderColor: isPrevious ? colors.primary : colors.border, backgroundColor: colors.card }}
-                >
-                  <CalendarDays size={19} color={isPrevious ? colors.primary : colors.textMuted} />
-                  <Text className="ml-3 flex-1 text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {label}
-                  </Text>
-                  {isPrevious ? (
-                    <Text className="mr-2 text-[10px] font-extrabold text-primary">MÊS ANTERIOR</Text>
-                  ) : null}
-                  <Text className="text-xs text-slate-500 dark:text-slate-400">
-                    {item.budgetCount} categorias
-                  </Text>
-                </Pressable>
-              );
-            })}
-            {months.length === 0 ? (
-              <Text className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                Não há outros meses com planejamento salvo.
-              </Text>
-            ) : null}
-          </ScrollView>
-        </Animated.View>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {months.map((item) => {
+                const [itemYear, itemMonth] = item.referenceMonth.split('-').map(Number);
+                const label = `${MONTH_NAMES_PT[itemMonth - 1]} ${itemYear}`;
+                const isPrevious = item.referenceMonth === previousMonth;
+                return (
+                  <Pressable
+                    key={item.referenceMonth}
+                    onPress={() => onSelect(item.referenceMonth)}
+                    accessibilityRole="button"
+                    className="mb-2 min-h-14 flex-row items-center rounded-2xl border px-4"
+                    style={{ borderColor: isPrevious ? colors.primary : colors.border, backgroundColor: colors.card }}
+                  >
+                    <CalendarDays size={19} color={isPrevious ? colors.primary : colors.textMuted} />
+                    <Text className="ml-3 flex-1 text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {label}
+                    </Text>
+                    {isPrevious ? (
+                      <Text className="mr-2 text-[10px] font-extrabold text-primary">MÊS ANTERIOR</Text>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+              {months.length === 0 ? (
+                <Text className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                  Não há outros meses com planejamento salvo.
+                </Text>
+              ) : null}
+            </ScrollView>
+          </Animated.View>
+        </View>
       </View>
-    </View>
+    </Modal>
   );
 }
 
@@ -1542,7 +1773,7 @@ function BudgetEditorSheet({
   budget: BudgetCategoryProgress | null;
   colors: ReturnType<typeof useAppTheme>['colors'];
   onClose: () => void;
-  onSave: (categoryId: string, limitAmount: number) => void;
+  onSave: (categoryId: string, limitAmount: number) => void | Promise<void>;
   onDelete?: () => void;
   onManageCategories: () => void;
 }) {
@@ -1555,7 +1786,8 @@ function BudgetEditorSheet({
   const [error, setError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
-  function handleSave() {
+  async function handleSave() {
+    if (isSaving) return;
     const parsedLimit = parseCurrencyMaskBRL(limit);
     if (!categoryId) {
       setError('Selecione uma categoria.');
@@ -1568,136 +1800,157 @@ function BudgetEditorSheet({
     setError(null);
     setIsSaving(true);
     try {
-      onSave(categoryId, parsedLimit);
+      await onSave(categoryId, parsedLimit);
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : 'Não foi possível salvar o orçamento.');
+      const message =
+        saveError instanceof Error ? saveError.message : 'Não foi possível salvar o orçamento.';
+      setError(message);
+      Alert.alert('Não foi possível salvar o orçamento', message);
     } finally {
       setIsSaving(false);
     }
   }
 
   return (
-    <View style={[StyleSheet.absoluteFill, { zIndex: 50, elevation: 50 }]}>
-      <Pressable
-        onPress={onClose}
-        accessibilityLabel="Fechar orçamento"
-        style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.6)' }]}
-      />
-      <KeyboardAvoidingView
-        pointerEvents="box-none"
-        style={[StyleSheet.absoluteFill, { justifyContent: 'flex-end' }]}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      >
-        <Animated.View
-          entering={SlideInDown.duration(240)}
-          style={{
-            height: '88%',
-            flexShrink: 1,
-            overflow: 'hidden',
-            borderTopLeftRadius: 28,
-            borderTopRightRadius: 28,
-            backgroundColor: colors.background,
-          }}
-        >
-          <SafeAreaView className="flex-1 px-5 pt-5" edges={['bottom']}>
-            <View className="mb-4 flex-row items-center justify-between">
-              <View className="flex-1 pr-3">
-                <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
-                  {budget ? 'Editar orçamento' : 'Novo orçamento'}
-                </Text>
-                <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Defina o limite para este mês
-                </Text>
-              </View>
-              <Pressable
-                onPress={onClose}
-                accessibilityLabel="Cancelar"
-                className="h-10 w-10 items-center justify-center rounded-full bg-card-light dark:bg-card-dark"
-              >
-                <Text className="text-xl text-slate-500 dark:text-slate-300">×</Text>
-              </Pressable>
-            </View>
-
-            <CalculatorScrollView
-              className="flex-1"
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-              contentContainerStyle={{ paddingBottom: 20 }}
+    <Modal
+      visible
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={() => {
+        if (!isSaving) onClose();
+      }}
+    >
+      <CustomCalculatorKeyboard>
+        <View style={StyleSheet.absoluteFill}>
+          <Pressable
+            onPress={() => {
+              if (!isSaving) onClose();
+            }}
+            disabled={isSaving}
+            accessibilityLabel="Fechar orçamento"
+            style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.6)' }]}
+          />
+          <KeyboardAvoidingView
+            pointerEvents="box-none"
+            style={[StyleSheet.absoluteFill, { justifyContent: 'flex-end' }]}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          >
+            <Animated.View
+              entering={SlideInDown.duration(240)}
+              style={{
+                height: '88%',
+                flexShrink: 1,
+                overflow: 'hidden',
+                borderTopLeftRadius: 28,
+                borderTopRightRadius: 28,
+                backgroundColor: colors.background,
+              }}
             >
-              <CalculatorAmountField
-                label="Limite mensal"
-                value={parseCurrencyMaskBRL(limit)}
-                onChangeValue={(value) => setLimit(numberToCurrencyMaskBRL(value))}
-                className="mb-4 h-16 justify-center rounded-2xl border border-slate-200 bg-card-light px-4 dark:border-slate-700 dark:bg-card-dark"
-                valueClassName="text-2xl font-extrabold text-slate-900 dark:text-slate-100"
-              />
-              <Text className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
-                Categoria de despesa
-              </Text>
-              {budget ? (
-                <View className="mb-5 flex-row items-center rounded-2xl bg-card-light p-3 dark:bg-card-dark">
-                  <CategoryBadge category={budget.category} />
-                  <Text className="ml-3 text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {budget.category.name}
-                  </Text>
-                </View>
-              ) : categories.length === 0 ? (
-                <View className="mb-5 items-center rounded-2xl bg-card-light px-4 py-6 dark:bg-card-dark">
-                  <Text className="text-center text-sm font-semibold text-slate-800 dark:text-slate-100">
-                    Nenhuma categoria de despesa disponível
-                  </Text>
-                  <Pressable onPress={onManageCategories} className="mt-3 rounded-full bg-primary/10 px-4 py-2">
-                    <Text className="text-xs font-bold text-primary dark:text-primary-light">
-                      Gerenciar categorias
+              <SafeAreaView className="flex-1 px-5 pt-5" edges={['bottom']}>
+                <View className="mb-4 flex-row items-center justify-between">
+                  <View className="flex-1 pr-3">
+                    <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                      {budget ? 'Editar orçamento' : 'Novo orçamento'}
                     </Text>
+                    <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      Defina o limite para este mês
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => {
+                      if (!isSaving) onClose();
+                    }}
+                    disabled={isSaving}
+                    accessibilityLabel="Cancelar"
+                    className="h-10 w-10 items-center justify-center rounded-full bg-card-light dark:bg-card-dark"
+                  >
+                    <Text className="text-xl text-slate-500 dark:text-slate-300">×</Text>
                   </Pressable>
                 </View>
-              ) : (
-                <View className="mb-5 flex-row flex-wrap gap-2">
-                  {categories.map((category) => {
-                    const selected = category.id === categoryId;
-                    return (
-                      <CategoryChoice
-                        key={category.id}
-                        category={category}
-                        selected={selected}
-                        colors={colors}
-                        onPress={() => setCategoryId(category.id)}
-                      />
-                    );
-                  })}
-                </View>
-              )}
-              {error ? <Text className="mt-2 text-xs text-expense">{error}</Text> : null}
 
-              {onDelete ? (
-                <Pressable
-                  onPress={onDelete}
-                  className="mt-5 flex-row items-center justify-center gap-2 rounded-2xl border border-expense/30 py-3"
+                <CalculatorScrollView
+                  className="flex-1"
+                  keyboardShouldPersistTaps="handled"
+                  showsVerticalScrollIndicator={false}
+                  contentContainerStyle={{ paddingBottom: 20 }}
                 >
-                  <Trash2 size={16} color={colors.expense} />
-                  <Text className="text-sm font-bold text-expense">Remover orçamento</Text>
+                  <CalculatorAmountField
+                    label="Limite mensal"
+                    value={parseCurrencyMaskBRL(limit)}
+                    onChangeValue={(value) => setLimit(numberToCurrencyMaskBRL(value))}
+                    className="mb-4 h-16 justify-center rounded-2xl border border-slate-200 bg-card-light px-4 dark:border-slate-700 dark:bg-card-dark"
+                    valueClassName="text-2xl font-extrabold text-slate-900 dark:text-slate-100"
+                  />
+                  <Text className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    Categoria de despesa
+                  </Text>
+                  {budget ? (
+                    <View className="mb-5 flex-row items-center rounded-2xl bg-card-light p-3 dark:bg-card-dark">
+                      <CategoryBadge category={budget.category} />
+                      <Text className="ml-3 text-sm font-bold text-slate-900 dark:text-slate-100">
+                        {budget.category.name}
+                      </Text>
+                    </View>
+                  ) : categories.length === 0 ? (
+                    <View className="mb-5 items-center rounded-2xl bg-card-light px-4 py-6 dark:bg-card-dark">
+                      <Text className="text-center text-sm font-semibold text-slate-800 dark:text-slate-100">
+                        Nenhuma categoria de despesa disponível
+                      </Text>
+                      <Pressable onPress={onManageCategories} className="mt-3 rounded-full bg-primary/10 px-4 py-2">
+                        <Text className="text-xs font-bold text-primary dark:text-primary-light">
+                          Gerenciar categorias
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ) : (
+                    <View className="mb-5 flex-row flex-wrap gap-2">
+                      {categories.map((category) => {
+                        const selected = category.id === categoryId;
+                        return (
+                          <CategoryChoice
+                            key={category.id}
+                            category={category}
+                            selected={selected}
+                            colors={colors}
+                            onPress={() => setCategoryId(category.id)}
+                          />
+                        );
+                      })}
+                    </View>
+                  )}
+                  {error ? <Text className="mt-2 text-xs text-expense">{error}</Text> : null}
+
+                  {onDelete ? (
+                    <Pressable
+                      onPress={onDelete}
+                      className="mt-5 flex-row items-center justify-center gap-2 rounded-2xl border border-expense/30 py-3"
+                    >
+                      <Trash2 size={16} color={colors.expense} />
+                      <Text className="text-sm font-bold text-expense">Remover orçamento</Text>
+                    </Pressable>
+                  ) : null}
+                </CalculatorScrollView>
+                <Pressable
+                  onPress={() => void handleSave()}
+                  disabled={isSaving || categories.length === 0}
+                  className="mb-3 items-center rounded-2xl bg-primary py-4 active:opacity-80"
+                  style={{ opacity: isSaving || categories.length === 0 ? 0.6 : 1 }}
+                >
+                  <Text className="text-sm font-extrabold text-white">
+                    {isSaving ? 'SALVANDO...' : budget ? 'SALVAR ALTERAÇÕES' : 'DEFINIR ORÇAMENTO'}
+                  </Text>
                 </Pressable>
-              ) : null}
-            </CalculatorScrollView>
-            <Pressable
-              onPress={handleSave}
-              disabled={isSaving || categories.length === 0}
-              className="mb-3 items-center rounded-2xl bg-primary py-4 active:opacity-80"
-              style={{ opacity: isSaving || categories.length === 0 ? 0.6 : 1 }}
-            >
-              <Text className="text-sm font-extrabold text-white">
-                {isSaving ? 'SALVANDO...' : budget ? 'SALVAR ALTERAÇÕES' : 'DEFINIR ORÇAMENTO'}
-              </Text>
-            </Pressable>
-          </SafeAreaView>
-        </Animated.View>
-      </KeyboardAvoidingView>
-    </View>
+              </SafeAreaView>
+            </Animated.View>
+          </KeyboardAvoidingView>
+        </View>
+      </CustomCalculatorKeyboard>
+    </Modal>
   );
 }
 
-function CategoryBadge({ category }: { category: Category }) {
+function CategoryBadge({ category }: { category: Pick<Category, 'color' | 'icon'> }) {
   const Icon = getCategoryIcon(category.icon);
   return (
     <View

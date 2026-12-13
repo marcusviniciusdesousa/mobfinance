@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import { notifyDataChanged } from '@/services/dataRefresh';
 import { View } from 'react-native';
 import { TransactionModal } from '@/components/transactions/TransactionModal';
 import { useAuth } from '@/services/auth/AuthProvider';
@@ -8,7 +9,7 @@ import type {
   TransactionType,
 } from '@/types/database';
 
-type NewTransactionType = Exclude<TransactionType, 'adjustment'> | 'card_expense';
+type NewTransactionType = TransactionType | 'card_expense';
 
 interface TransactionModalRequest {
   type?: NewTransactionType;
@@ -49,8 +50,14 @@ export function TransactionModalProvider({ children }: React.PropsWithChildren) 
   }, []);
 
   const handleSaved = useCallback(() => {
-    request.onSaved?.();
+    if (request.onSaved) {
+      request.onSaved();
+    } else {
+      // Abertura pelo botão "+" global: avisa as telas montadas para recarregarem.
+      notifyDataChanged();
+    }
     setVisible(false);
+    setRequest({});
   }, [request]);
 
   const contextValue = useMemo(
@@ -58,7 +65,7 @@ export function TransactionModalProvider({ children }: React.PropsWithChildren) 
     [openTransactionModal]
   );
   const initialType =
-    request.transaction && request.transaction.type !== 'adjustment'
+    request.transaction
       ? request.transaction.type
       : request.type ?? 'expense';
 

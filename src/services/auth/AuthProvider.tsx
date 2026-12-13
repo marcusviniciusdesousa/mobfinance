@@ -7,645 +7,662 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { AppState, Platform } from 'react-native';
+import { AppState, AppStateStatus } from 'react-native';
 import * as LocalAuthentication from 'expo-local-authentication';
-import type { Session, User } from '@supabase/supabase-js';
+import { Session, User } from '@supabase/supabase-js';
+import { supabase } from '@/services/supabase';
 import {
-  deleteUserAccountCascadeOffline,
-  getLocalProfile,
-  initializeDatabase,
-  upsertLocalProfile,
-} from '@/database/sqlite';
+  deleteUserAccountCascade,
+  getProfile,
+  upsertProfile,
+} from '@/services/supabaseRepository';
+import { useOnDataChanged } from '@/services/dataRefresh';
+import { AppLockType, Profile } from '@/types/database';
 import {
-  clearAllAppLockSecrets,
-  getAppLockConfig,
-  isWeakPin,
-  saveLockMethod,
-  savePatternSecret,
-  savePinSecret,
-  verifyPatternSecret,
-  verifyPinSecret,
+  AppLockSettings,
+  clearAppLockSettings,
+  enablePatternLock,
+  enablePinLock,
+  getAppLockSettings,
+  setBiometricEnabled,
+  verifyPatternLock,
+  verifyPinLock,
   type LockMethod,
 } from '@/services/security/appLockStorage';
-import { supabase } from '@/services/supabase';
-import { syncEngine } from '@/services/syncEngine';
-import { DEFAULT_HOME_CARDS_CONFIG, type Profile } from '@/types/database';
-import { translateAuthError } from '@/utils/authErrors';
-
-interface AuthActionResult {
-  error: string | null;
-}
+import { AppLockScreen } from '@/components/security/AppLockScreen';
 
 interface AuthContextValue {
-  session: Session | null;
   user: User | null;
+  session: Session | null;
   profile: Profile | null;
-  isLoading: boolean;
+  loading: boolean;
+  isAppLocked: boolean;
+  lockSettings: AppLockSettings;
+  signIn: (email: string, password: string) => Promise<void>;
+  signUp: (params: {
+    email: string;
+    password: string;
+    fullName: string;
+  }) => Promise<{ needsEmailConfirmation: boolean }>;
+  signOut: () => Promise<void>;
+  resetPassword: (email: string) => Promise<void>;
+  deleteAccount: () => Promise<void>;
+  updateProfileName: (fullName: string) => Promise<void>;
+  refreshProfile: () => Promise<void>;
+  unlockWithPin: (pin: string) => Promise<boolean>;
+  unlockWithPattern: (pattern: number[]) => Promise<boolean>;
+  unlockWithBiometrics: () => Promise<boolean>;
+  verifyPin: (pin: string) => Promise<boolean>;
+  verifyPattern: (pattern: number[]) => Promise<boolean>;
+  unlockDirect: () => void;
   lockMethod: LockMethod;
   pinLength: 4 | 6;
   hasPin: boolean;
   hasPattern: boolean;
   biometricAvailable: boolean;
-  biometricEnabled: boolean;
-  isLocked: boolean;
   isAuthenticatingBiometrics: boolean;
-  signIn: (email: string, password: string) => Promise<AuthActionResult>;
-  signUp: (fullName: string, email: string, password: string) => Promise<AuthActionResult>;
-  resetPassword: (email: string) => Promise<AuthActionResult>;
-  signOut: () => Promise<void>;
-  deleteAccount: () => Promise<AuthActionResult>;
-  refreshProfile: () => void;
-  updateProfileName: (fullName: string) => Promise<AuthActionResult>;
-  configureBiometricLock: () => Promise<AuthActionResult>;
-  configurePinLock: (pin: string) => Promise<AuthActionResult>;
-  configurePatternLock: (pattern: number[]) => Promise<AuthActionResult>;
+  configurePinLock: (pin: string, biometricEnabled: boolean) => Promise<void>;
+  configurePatternLock: (
+    pattern: number[],
+    biometricEnabled: boolean
+  ) => Promise<void>;
+  updateBiometricLock: (biometricEnabled: boolean) => Promise<void>;
   disableAppLock: () => Promise<void>;
-  verifyPin: (pin: string) => Promise<boolean>;
-  verifyPattern: (pattern: number[]) => Promise<boolean>;
-  unlockWithBiometrics: () => Promise<boolean>;
-  unlockDirect: () => void;
-  lockApp: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
-async function checkBiometricAvailability(): Promise<boolean> {
-  if (Platform.OS === 'web') return false;
-  try {
-    const level = await LocalAuthentication.getEnrolledLevelAsync();
-    return level !== LocalAuthentication.SecurityLevel.NONE;
-  } catch {
-    return false;
-  }
-}
+const DEFAULT_LOCK_SETTINGS: AppLockSettings = {
+  enabled: false,
+  type: 'none',
+  biometricEnabled: false,
+  updatedAt: null,
+};
 
-export function AuthProvider({ children }: { children: React.ReactNode }) {
+export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
+  children,
+}) => {
   const [session, setSession] = useState<Session | null>(null);
+  const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [lockMethod, setLockMethod] = useState<LockMethod>('none');
-  const [pinLength, setPinLength] = useState<4 | 6>(4);
-  const [hasPin, setHasPin] = useState(false);
-  const [hasPattern, setHasPattern] = useState(false);
-  const [biometricAvailable, setBiometricAvailable] = useState(false);
-  const [isLocked, setIsLocked] = useState(false);
-  const [isAuthenticatingBiometrics, setIsAuthenticatingBiometrics] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [lockSettings, setLockSettings] = useState<AppLockSettings>(
+    DEFAULT_LOCK_SETTINGS
+  );
+  const [isAppLocked, setIsAppLocked] = useState(false);
 
-  const appStateRef = useRef<string | null | undefined>(AppState.currentState);
-  const isAuthenticatingRef = useRef(false);
-  const lockMethodRef = useRef<LockMethod>('none');
-  const hasSessionRef = useRef(false);
-
-  useEffect(() => {
-    lockMethodRef.current = lockMethod;
-  }, [lockMethod]);
+  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const backgroundAtRef = useRef<number | null>(null);
+  const biometricInFlightRef = useRef(false);
+  const [biometricHw, setBiometricHw] = useState(false);
+  const [isAuthenticatingBiometrics, setIsAuthenticatingBiometrics] =
+    useState(false);
 
   useEffect(() => {
-    hasSessionRef.current = Boolean(session);
-  }, [session]);
+    let active = true;
+    Promise.all([
+      LocalAuthentication.hasHardwareAsync(),
+      LocalAuthentication.isEnrolledAsync(),
+    ])
+      .then(([hasHardware, isEnrolled]) => {
+        if (active) setBiometricHw(hasHardware && isEnrolled);
+      })
+      .catch(() => {
+        if (active) setBiometricHw(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
-  const refreshProfile = useCallback(() => {
-    if (!session?.user?.id) {
+  const refreshProfile = useCallback(async () => {
+    if (!user?.id) {
       setProfile(null);
       return;
     }
-    setProfile(getLocalProfile(session.user.id));
-  }, [session?.user?.id]);
-
-  const ensureLocalProfileAndSync = useCallback(async (currentUser: User, lockActive?: boolean) => {
     try {
-      initializeDatabase();
-      let local = getLocalProfile(currentUser.id);
-      if (!local) {
-        const fullName =
-          typeof currentUser.user_metadata?.full_name === 'string'
-            ? currentUser.user_metadata.full_name
-            : null;
+      const remoteProfile = await getProfile(user.id);
+      setProfile(remoteProfile);
+    } catch (error) {
+      console.warn('[AuthProvider] Falha ao atualizar perfil:', error);
+    }
+  }, [user?.id]);
 
-        local = upsertLocalProfile(
-          {
-            id: currentUser.id,
-            email: currentUser.email ?? '',
-            full_name: fullName,
-            default_account_id: null,
-            planning_cc_mode: 'due_date',
-            biometric_enabled: lockActive ?? false,
-            theme_mode: 'system',
-            home_cards_config: DEFAULT_HOME_CARDS_CONFIG,
-          },
-          true
-        );
+  const ensureProfile = useCallback(
+    async (authUser: User, explicitFullName?: string): Promise<Profile> => {
+      const existing = await getProfile(authUser.id);
+
+      const resolvedName =
+        explicitFullName?.trim() ||
+        existing?.full_name ||
+        (authUser.user_metadata?.full_name as string | undefined) ||
+        authUser.email?.split('@')[0] ||
+        'Usuário';
+
+      const email = authUser.email ?? existing?.email ?? '';
+
+      if (existing) {
+        if (explicitFullName?.trim() && existing.full_name !== resolvedName) {
+          const updated = await upsertProfile({
+            ...existing,
+            id: authUser.id,
+            email,
+            full_name: resolvedName,
+          });
+          setProfile(updated);
+          return updated;
+        }
+        setProfile(existing);
+        return existing;
       }
 
-      setProfile(local);
-
-      // 1º: Envia alterações/exclusões pendentes locais para a nuvem antes de baixar dados
-      await syncEngine.syncPendingQueue();
-      // 2º: Só depois sincroniza registros atualizados do Supabase
-      await syncEngine.pullFromSupabase(currentUser.id);
-      setProfile(getLocalProfile(currentUser.id));
-    } catch {
-      // Operação offline-first: falhas de rede durante bootstrap não impedem o uso local
-    }
-  }, []);
-
-  const syncLockStateToProfile = useCallback(
-    (enabled: boolean) => {
-      if (!session?.user) return;
-      const existing = getLocalProfile(session.user.id);
-      const updated = upsertLocalProfile(
-        {
-          id: session.user.id,
-          email: existing?.email ?? session.user.email ?? '',
-          full_name:
-            existing?.full_name ??
-            (typeof session.user.user_metadata?.full_name === 'string'
-              ? session.user.user_metadata.full_name
-              : null),
-          default_account_id: existing?.default_account_id ?? null,
-          planning_cc_mode: existing?.planning_cc_mode ?? 'due_date',
-          biometric_enabled: enabled,
-          theme_mode: existing?.theme_mode ?? 'system',
-          home_cards_config: existing?.home_cards_config ?? DEFAULT_HOME_CARDS_CONFIG,
-        },
-        true
-      );
-      setProfile(updated);
+      const created = await upsertProfile({
+        id: authUser.id,
+        email,
+        full_name: resolvedName,
+        currency: 'BRL',
+        language: 'pt-BR',
+      });
+      setProfile(created);
+      return created;
     },
-    [session]
+    []
   );
 
-  const unlockWithBiometrics = useCallback(async (): Promise<boolean> => {
-    if (Platform.OS === 'web') {
-      setIsLocked(false);
-      return true;
-    }
+  const syncLockStateToProfile = useCallback(
+    async (
+      targetUser: User | null,
+      nextSettings: AppLockSettings
+    ): Promise<void> => {
+      if (!targetUser?.id) return;
 
-    if (isAuthenticatingRef.current) {
-      return false;
-    }
+      const currentProfile =
+        (await getProfile(targetUser.id)) ??
+        (await ensureProfile(targetUser));
 
-    isAuthenticatingRef.current = true;
-    setIsAuthenticatingBiometrics(true);
-
-    try {
-      const enrolledLevel = await LocalAuthentication.getEnrolledLevelAsync();
-      if (enrolledLevel === LocalAuthentication.SecurityLevel.NONE) {
-        setIsLocked(false);
-        return true;
-      }
-
-      const result = await LocalAuthentication.authenticateAsync({
-        promptMessage: 'Desbloquear o MobFinance',
-        cancelLabel: 'Cancelar',
-        disableDeviceFallback: false,
+      const updated = await upsertProfile({
+        ...currentProfile,
+        id: targetUser.id,
+        email: targetUser.email ?? currentProfile.email,
+        app_lock_enabled: nextSettings.enabled,
+        app_lock_type: nextSettings.type as AppLockType,
+        app_lock_biometric: nextSettings.biometricEnabled,
+        app_lock_updated_at: nextSettings.updatedAt ?? new Date().toISOString(),
       });
 
-      if (result.success) {
-        setIsLocked(false);
-        return true;
+      setProfile(updated);
+    },
+    [ensureProfile]
+  );
+
+  const loadUserSecurityAndProfile = useCallback(
+    async (authUser: User, lockOnLoad: boolean) => {
+      // O bloqueio é local (SecureStore): resolve antes de qualquer chamada de rede,
+      // para que uma falha ao carregar o perfil nunca deixe o app destrancado.
+      const localLock = await getAppLockSettings(authUser.id);
+      setLockSettings(localLock);
+
+      if (lockOnLoad && localLock.enabled && localLock.type !== 'none') {
+        setIsAppLocked(true);
       }
 
-      return false;
-    } catch {
-      return false;
-    } finally {
-      isAuthenticatingRef.current = false;
-      setIsAuthenticatingBiometrics(false);
-    }
-  }, []);
+      try {
+        const remoteProfile = await ensureProfile(authUser);
+        setProfile(remoteProfile);
+      } catch (error) {
+        console.warn('[AuthProvider] Falha ao carregar perfil:', error);
+      }
+    },
+    [ensureProfile]
+  );
 
-  const unlockDirect = useCallback(() => {
-    setIsLocked(false);
-  }, []);
+  // Ao reconectar: se a sessão não pôde ser restaurada offline, tenta de novo; senão recarrega o perfil.
+  useOnDataChanged(() => {
+    void (async () => {
+      try {
+        if (!session) {
+          const {
+            data: { session: restored },
+          } = await supabase.auth.getSession();
+          if (restored?.user) {
+            setSession(restored);
+            setUser(restored.user);
+            await loadUserSecurityAndProfile(restored.user, false);
+          }
+          return;
+        }
+        await refreshProfile();
+      } catch (error) {
+        console.warn('[AuthProvider] Falha ao recuperar sessão/perfil:', error);
+      }
+    })();
+  });
 
   useEffect(() => {
     let mounted = true;
 
-    async function bootstrapAuth() {
+    const bootstrapSession = async () => {
       try {
-        initializeDatabase();
-        const [bioAvail, sessionResult] = await Promise.all([
-          checkBiometricAvailability(),
-          supabase.auth.getSession(),
-        ]);
+        const {
+          data: { session: currentSession },
+        } = await supabase.auth.getSession();
 
         if (!mounted) return;
 
-        const activeSession = sessionResult.data.session;
-        const lockConfig = await getAppLockConfig(activeSession?.user?.id ?? null);
-        if (!mounted) return;
+        setSession(currentSession);
+        setUser(currentSession?.user ?? null);
 
-        setLockMethod(lockConfig.method);
-        lockMethodRef.current = lockConfig.method;
-        setPinLength(lockConfig.pinLength);
-        setHasPin(lockConfig.hasPin);
-        setHasPattern(lockConfig.hasPattern);
-        setBiometricAvailable(bioAvail);
-
-        setSession(activeSession);
-        hasSessionRef.current = Boolean(activeSession);
-
-        if (activeSession?.user) {
-          if (lockConfig.method !== 'none') {
-            setIsLocked(true);
-          }
-          void ensureLocalProfileAndSync(activeSession.user, lockConfig.method !== 'none');
+        if (currentSession?.user) {
+          await loadUserSecurityAndProfile(currentSession.user, true);
+        } else {
+          setProfile(null);
+          setLockSettings(DEFAULT_LOCK_SETTINGS);
+          setIsAppLocked(false);
         }
+      } catch (error) {
+        console.warn('[AuthProvider] Erro ao restaurar sessão:', error);
       } finally {
         if (mounted) {
-          setIsLoading(false);
+          setLoading(false);
         }
       }
-    }
+    };
 
-    void bootstrapAuth();
+    bootstrapSession();
 
-    const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!mounted) return;
+
       setSession(nextSession);
-      hasSessionRef.current = Boolean(nextSession);
+      setUser(nextSession?.user ?? null);
 
-      if (!nextSession) {
-        setIsLocked(false);
+      if (!nextSession?.user) {
         setProfile(null);
-        setLockMethod('none');
-        lockMethodRef.current = 'none';
-        setHasPin(false);
-        setHasPattern(false);
-      } else if (nextSession.user) {
-        void getAppLockConfig(nextSession.user.id).then((cfg) => {
-          setLockMethod(cfg.method);
-          lockMethodRef.current = cfg.method;
-          setPinLength(cfg.pinLength);
-          setHasPin(cfg.hasPin);
-          setHasPattern(cfg.hasPattern);
-          void ensureLocalProfileAndSync(nextSession.user, cfg.method !== 'none');
-        });
+        setLockSettings(DEFAULT_LOCK_SETTINGS);
+        setIsAppLocked(false);
+        return;
+      }
+
+      if (event === 'SIGNED_IN' || event === 'USER_UPDATED') {
+        const authUser = nextSession.user;
+        // Fora do callback: chamar o Supabase aqui dentro pode causar deadlock no auth-js.
+        setTimeout(() => {
+          if (!mounted) return;
+          loadUserSecurityAndProfile(authUser, false).catch((err) => {
+            console.warn('[AuthProvider] Erro ao carregar perfil:', err);
+          });
+        }, 0);
       }
     });
 
     return () => {
       mounted = false;
-      authListener.subscription.unsubscribe();
+      subscription.unsubscribe();
     };
-  }, [ensureLocalProfileAndSync]);
+  }, [loadUserSecurityAndProfile]);
 
-  // Bloqueia o aplicativo ao voltar do segundo plano quando algum método de App Lock estiver ativo
   useEffect(() => {
-    const subscription = AppState.addEventListener('change', (nextState) => {
+    const handleAppStateChange = (nextState: AppStateStatus) => {
       const prevState = appStateRef.current;
       appStateRef.current = nextState;
 
-      const leftForeground =
-        prevState === 'active' && (nextState === 'background' || nextState === 'inactive');
-      const returnedToForeground = prevState === 'background' && nextState === 'active';
+      // O prompt biométrico do sistema move o app para inactive/active; ignorar.
+      if (biometricInFlightRef.current) {
+        backgroundAtRef.current = null;
+        return;
+      }
+
+      if (nextState === 'background' || nextState === 'inactive') {
+        if (backgroundAtRef.current === null) {
+          backgroundAtRef.current = Date.now();
+        }
+        return;
+      }
 
       if (
-        (leftForeground || returnedToForeground) &&
-        hasSessionRef.current &&
-        lockMethodRef.current !== 'none' &&
-        !isAuthenticatingRef.current
+        nextState === 'active' &&
+        (prevState === 'background' || prevState === 'inactive')
       ) {
-        setIsLocked(true);
-      }
-    });
+        const elapsedMs =
+          backgroundAtRef.current !== null
+            ? Date.now() - backgroundAtRef.current
+            : 0;
+        backgroundAtRef.current = null;
 
-    return () => {
-      subscription.remove();
+        if (
+          user?.id &&
+          lockSettings.enabled &&
+          lockSettings.type !== 'none' &&
+          elapsedMs > 2500
+        ) {
+          setIsAppLocked(true);
+        }
+      }
     };
-  }, []);
+
+    const subscription = AppState.addEventListener(
+      'change',
+      handleAppStateChange
+    );
+    return () => subscription.remove();
+  }, [lockSettings.enabled, lockSettings.type, user?.id]);
 
   const signIn = useCallback(
-    async (email: string, password: string): Promise<AuthActionResult> => {
-      try {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: email.trim(),
-          password,
-        });
+    async (email: string, password: string) => {
+      const { error } = await supabase.auth.signInWithPassword({
+        email: email.trim().toLowerCase(),
+        password,
+      });
 
-        if (error) {
-          return { error: translateAuthError(error.message) };
-        }
-
-        if (data.user) {
-          void ensureLocalProfileAndSync(data.user, lockMethodRef.current !== 'none');
-        }
-
-        return { error: null };
-      } catch (err) {
-        return { error: translateAuthError(err instanceof Error ? err.message : null) };
+      if (error) {
+        throw error;
       }
-    },
-    [ensureLocalProfileAndSync]
-  );
-
-  const signUp = useCallback(
-    async (fullName: string, email: string, password: string): Promise<AuthActionResult> => {
-      const trimmedName = fullName.trim();
-      const trimmedEmail = email.trim();
-
-      try {
-        const { data, error } = await supabase.auth.signUp({
-          email: trimmedEmail,
-          password,
-          options: {
-            data: {
-              full_name: trimmedName,
-            },
-          },
-        });
-
-        if (error) {
-          return { error: translateAuthError(error.message) };
-        }
-
-        if (data.user) {
-          const created = upsertLocalProfile(
-            {
-              id: data.user.id,
-              email: trimmedEmail,
-              full_name: trimmedName || null,
-              default_account_id: null,
-              planning_cc_mode: 'due_date',
-              biometric_enabled: false,
-              theme_mode: 'system',
-              home_cards_config: DEFAULT_HOME_CARDS_CONFIG,
-            },
-            true
-          );
-          setProfile(created);
-          if (data.session) {
-            void syncEngine.syncPendingQueue();
-          }
-        }
-
-        return { error: null };
-      } catch (err) {
-        return { error: translateAuthError(err instanceof Error ? err.message : null) };
-      }
+      // Sessão e perfil são carregados pelo listener onAuthStateChange (SIGNED_IN).
     },
     []
   );
 
-  const resetPassword = useCallback(async (email: string): Promise<AuthActionResult> => {
-    try {
-      const { error } = await supabase.auth.resetPasswordForEmail(email.trim());
+  const signUp = useCallback(
+    async (params: {
+      email: string;
+      password: string;
+      fullName: string;
+    }): Promise<{ needsEmailConfirmation: boolean }> => {
+      const cleanEmail = params.email.trim().toLowerCase();
+      const cleanName = params.fullName.trim();
+
+      const { data, error } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password: params.password,
+        options: {
+          data: {
+            full_name: cleanName,
+          },
+        },
+      });
+
       if (error) {
-        return { error: translateAuthError(error.message) };
+        throw error;
       }
-      return { error: null };
-    } catch (err) {
-      return { error: translateAuthError(err instanceof Error ? err.message : null) };
+
+      if (data.user && data.session) {
+        setSession(data.session);
+        setUser(data.user);
+        await ensureProfile(data.user, cleanName);
+        setIsAppLocked(false);
+        return { needsEmailConfirmation: false };
+      }
+
+      return { needsEmailConfirmation: true };
+    },
+    [ensureProfile]
+  );
+
+  const signOut = useCallback(async () => {
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      console.warn('[AuthProvider] Erro ao sair:', error.message);
+    }
+    setSession(null);
+    setUser(null);
+    setProfile(null);
+    setLockSettings(DEFAULT_LOCK_SETTINGS);
+    setIsAppLocked(false);
+  }, []);
+
+  const resetPassword = useCallback(async (email: string) => {
+    const { error } = await supabase.auth.resetPasswordForEmail(
+      email.trim().toLowerCase()
+    );
+    if (error) {
+      throw error;
     }
   }, []);
 
-  const signOut = useCallback(async (): Promise<void> => {
-    setIsLocked(false);
-    try {
-      // Tenta descarregar exclusões/alterações pendentes antes de invalidar a sessão
-      await Promise.race([
-        syncEngine.syncPendingQueue(),
-        new Promise((resolve) => setTimeout(resolve, 4000)),
-      ]);
-    } catch {
-      // Não bloqueia o logout caso esteja offline
+  const deleteAccount = useCallback(async () => {
+    if (!user?.id) {
+      throw new Error('Usuário não autenticado.');
     }
-    await supabase.auth.signOut();
-  }, []);
 
-  const deleteAccount = useCallback(async (): Promise<AuthActionResult> => {
-    if (!session?.user?.id) return { error: 'Usuário não autenticado.' };
-    const currentUserId = session.user.id;
-    try {
-      deleteUserAccountCascadeOffline(currentUserId);
-      await syncEngine.syncPendingQueue();
-      await clearAllAppLockSecrets(currentUserId);
-      await supabase.auth.signOut();
-      setProfile(null);
-      setIsLocked(false);
-      return { error: null };
-    } catch (error) {
-      return {
-        error: error instanceof Error
-          ? error.message
-          : 'Não foi possível excluir a conta permanentemente.',
-      };
-    }
-  }, [session?.user?.id]);
+    const targetUserId = user.id;
+
+    // A RPC remove o usuário em auth.users; as FKs ON DELETE CASCADE apagam os dados.
+    // Só limpamos o estado local depois que o servidor confirmou a exclusão.
+    await deleteUserAccountCascade(targetUserId);
+
+    await clearAppLockSettings(targetUserId);
+    await supabase.auth.signOut().catch(() => undefined);
+    setSession(null);
+    setUser(null);
+    setProfile(null);
+    setLockSettings(DEFAULT_LOCK_SETTINGS);
+    setIsAppLocked(false);
+  }, [user?.id]);
 
   const updateProfileName = useCallback(
-    async (fullName: string): Promise<AuthActionResult> => {
-      if (!session?.user) {
-        return { error: 'Usuário não autenticado.' };
+    async (fullName: string) => {
+      if (!user?.id) {
+        throw new Error('Usuário não autenticado.');
       }
-
       const trimmed = fullName.trim();
       if (!trimmed) {
-        return { error: 'Informe um nome válido.' };
+        throw new Error('Informe um nome válido.');
       }
 
-      const existing = getLocalProfile(session.user.id);
-      const updated = upsertLocalProfile(
-        {
-          id: session.user.id,
-          email: existing?.email ?? session.user.email ?? '',
-          full_name: trimmed,
-          default_account_id: existing?.default_account_id ?? null,
-          planning_cc_mode: existing?.planning_cc_mode ?? 'due_date',
-          biometric_enabled: existing?.biometric_enabled ?? lockMethodRef.current !== 'none',
-          theme_mode: existing?.theme_mode ?? 'system',
-          home_cards_config: existing?.home_cards_config ?? DEFAULT_HOME_CARDS_CONFIG,
-        },
-        true
-      );
+      await supabase.auth.updateUser({
+        data: { full_name: trimmed },
+      });
+
+      const currentProfile =
+        profile ?? (await getProfile(user.id)) ?? (await ensureProfile(user));
+
+      const updated = await upsertProfile({
+        ...currentProfile,
+        id: user.id,
+        email: user.email ?? currentProfile.email,
+        full_name: trimmed,
+      });
+
       setProfile(updated);
-
-      // Atualiza metadata do Supabase Auth em segundo plano se estiver online
-      void supabase.auth.updateUser({ data: { full_name: trimmed } }).catch(() => undefined);
-
-      return { error: null };
     },
-    [session]
+    [ensureProfile, profile, user]
   );
 
-  const configureBiometricLock = useCallback(async (): Promise<AuthActionResult> => {
-    if (Platform.OS !== 'web') {
-      const enrolledLevel = await LocalAuthentication.getEnrolledLevelAsync();
-      if (enrolledLevel === LocalAuthentication.SecurityLevel.NONE) {
-        return {
-          error:
-            'Nenhuma biometria, PIN ou senha de bloqueio está configurada neste aparelho.',
-        };
+  const unlockWithPin = useCallback(
+    async (pin: string): Promise<boolean> => {
+      if (!user?.id) return false;
+      const valid = await verifyPinLock(user.id, pin);
+      if (valid) {
+        setIsAppLocked(false);
       }
+      return valid;
+    },
+    [user?.id]
+  );
 
-      isAuthenticatingRef.current = true;
-      setIsAuthenticatingBiometrics(true);
-      try {
-        const authResult = await LocalAuthentication.authenticateAsync({
-          promptMessage: 'Confirmar ativação da biometria no MobFinance',
-          cancelLabel: 'Cancelar',
-          disableDeviceFallback: false,
-        });
-
-        if (!authResult.success) {
-          return { error: 'Autenticação cancelada. A biometria não foi ativada.' };
-        }
-      } finally {
-        isAuthenticatingRef.current = false;
-        setIsAuthenticatingBiometrics(false);
+  const unlockWithPattern = useCallback(
+    async (pattern: number[]): Promise<boolean> => {
+      if (!user?.id) return false;
+      const valid = await verifyPatternLock(user.id, pattern);
+      if (valid) {
+        setIsAppLocked(false);
       }
+      return valid;
+    },
+    [user?.id]
+  );
+
+  const unlockWithBiometrics = useCallback(async (): Promise<boolean> => {
+    if (!lockSettings.enabled || !lockSettings.biometricEnabled || !biometricHw) {
+      return false;
     }
-
-    const uid = session?.user?.id ?? null;
-    await saveLockMethod('biometric', uid);
-    setLockMethod('biometric');
-    lockMethodRef.current = 'biometric';
-    setBiometricAvailable(true);
-    syncLockStateToProfile(true);
-    return { error: null };
-  }, [session?.user?.id, syncLockStateToProfile]);
-
-  const configurePinLock = useCallback(
-    async (pin: string): Promise<AuthActionResult> => {
-      if (!/^\d{4}$|^\d{6}$/.test(pin)) {
-        return { error: 'O PIN precisa ter exatamente 4 ou 6 dígitos numéricos.' };
+    biometricInFlightRef.current = true;
+    setIsAuthenticatingBiometrics(true);
+    try {
+      const result = await LocalAuthentication.authenticateAsync({
+        promptMessage: 'Desbloquear MobFinance',
+        cancelLabel: 'Cancelar',
+        disableDeviceFallback: true,
+      });
+      if (result.success) {
+        setIsAppLocked(false);
       }
-      if (isWeakPin(pin)) {
-        return {
-          error: 'Escolha um PIN mais seguro (evite sequências como 1234 ou dígitos repetidos).',
-        };
-      }
-
-      const uid = session?.user?.id ?? null;
-      await savePinSecret(pin, uid);
-      await saveLockMethod('pin', uid);
-      setPinLength(pin.length === 6 ? 6 : 4);
-      setHasPin(true);
-      setLockMethod('pin');
-      lockMethodRef.current = 'pin';
-      syncLockStateToProfile(true);
-      return { error: null };
-    },
-    [session?.user?.id, syncLockStateToProfile]
-  );
-
-  const configurePatternLock = useCallback(
-    async (pattern: number[]): Promise<AuthActionResult> => {
-      if (pattern.length < 4) {
-        return { error: 'Conecte pelo menos 4 pontos na grade para salvar o padrão.' };
-      }
-
-      const uid = session?.user?.id ?? null;
-      await savePatternSecret(pattern, uid);
-      await saveLockMethod('pattern', uid);
-      setHasPattern(true);
-      setLockMethod('pattern');
-      lockMethodRef.current = 'pattern';
-      syncLockStateToProfile(true);
-      return { error: null };
-    },
-    [session?.user?.id, syncLockStateToProfile]
-  );
-
-  const disableAppLock = useCallback(async (): Promise<void> => {
-    const uid = session?.user?.id ?? null;
-    await clearAllAppLockSecrets(uid);
-    setLockMethod('none');
-    lockMethodRef.current = 'none';
-    setHasPin(false);
-    setHasPattern(false);
-    setIsLocked(false);
-    syncLockStateToProfile(false);
-  }, [session?.user?.id, syncLockStateToProfile]);
+      return result.success;
+    } catch (error) {
+      console.warn('[AuthProvider] Falha na biometria:', error);
+      return false;
+    } finally {
+      setIsAuthenticatingBiometrics(false);
+      setTimeout(() => {
+        biometricInFlightRef.current = false;
+        backgroundAtRef.current = null;
+      }, 800);
+    }
+  }, [biometricHw, lockSettings.biometricEnabled, lockSettings.enabled]);
 
   const verifyPin = useCallback(
-    async (pin: string): Promise<boolean> => {
-      return verifyPinSecret(pin, session?.user?.id ?? null);
-    },
-    [session?.user?.id]
+    async (pin: string): Promise<boolean> =>
+      user?.id ? verifyPinLock(user.id, pin) : false,
+    [user?.id]
   );
 
   const verifyPattern = useCallback(
-    async (pattern: number[]): Promise<boolean> => {
-      return verifyPatternSecret(pattern, session?.user?.id ?? null);
-    },
-    [session?.user?.id]
+    async (pattern: number[]): Promise<boolean> =>
+      user?.id ? verifyPatternLock(user.id, pattern) : false,
+    [user?.id]
   );
 
-  const lockApp = useCallback(() => {
-    if (session && lockMethod !== 'none') {
-      setIsLocked(true);
-    }
-  }, [session, lockMethod]);
+  const unlockDirect = useCallback(() => {
+    setIsAppLocked(false);
+  }, []);
+
+  const configurePinLock = useCallback(
+    async (pin: string, biometricEnabled: boolean) => {
+      if (!user?.id) throw new Error('Usuário não autenticado.');
+      const next = await enablePinLock(user.id, pin, biometricEnabled);
+      setLockSettings(next);
+      await syncLockStateToProfile(user, next);
+    },
+    [syncLockStateToProfile, user]
+  );
+
+  const configurePatternLock = useCallback(
+    async (pattern: number[], biometricEnabled: boolean) => {
+      if (!user?.id) throw new Error('Usuário não autenticado.');
+      const next = await enablePatternLock(user.id, pattern, biometricEnabled);
+      setLockSettings(next);
+      await syncLockStateToProfile(user, next);
+    },
+    [syncLockStateToProfile, user]
+  );
+
+  const updateBiometricLock = useCallback(
+    async (biometricEnabled: boolean) => {
+      if (!user?.id) throw new Error('Usuário não autenticado.');
+      if (biometricEnabled && !biometricHw) {
+        throw new Error('Biometria indisponível ou não cadastrada neste aparelho.');
+      }
+      const next = await setBiometricEnabled(user.id, biometricEnabled);
+      setLockSettings(next);
+      await syncLockStateToProfile(user, next);
+    },
+    [biometricHw, syncLockStateToProfile, user]
+  );
+
+  const disableAppLock = useCallback(async () => {
+    if (!user?.id) throw new Error('Usuário não autenticado.');
+    await clearAppLockSettings(user.id);
+    setLockSettings(DEFAULT_LOCK_SETTINGS);
+    setIsAppLocked(false);
+    await syncLockStateToProfile(user, DEFAULT_LOCK_SETTINGS);
+  }, [syncLockStateToProfile, user]);
+
+  const lockMethod: LockMethod = lockSettings.enabled ? lockSettings.type : 'none';
+  const pinLength: 4 | 6 = lockSettings.pinLength ?? 4;
+  const hasPin = lockSettings.type === 'pin';
+  const hasPattern = lockSettings.type === 'pattern';
+  const biometricAvailable =
+    lockSettings.enabled && lockSettings.biometricEnabled && biometricHw;
 
   const value = useMemo<AuthContextValue>(
     () => ({
+      user,
       session,
-      user: session?.user ?? null,
       profile,
-      isLoading,
+      loading,
+      isAppLocked,
+      lockSettings,
+      signIn,
+      signUp,
+      signOut,
+      resetPassword,
+      deleteAccount,
+      updateProfileName,
+      refreshProfile,
+      unlockWithPin,
+      unlockWithPattern,
+      unlockWithBiometrics,
+      verifyPin,
+      verifyPattern,
+      unlockDirect,
       lockMethod,
       pinLength,
       hasPin,
       hasPattern,
       biometricAvailable,
-      biometricEnabled: lockMethod !== 'none',
-      isLocked,
       isAuthenticatingBiometrics,
-      signIn,
-      signUp,
-      resetPassword,
-      signOut,
-      deleteAccount,
-      refreshProfile,
-      updateProfileName,
-      configureBiometricLock,
       configurePinLock,
       configurePatternLock,
+      updateBiometricLock,
       disableAppLock,
-      verifyPin,
-      verifyPattern,
-      unlockWithBiometrics,
-      unlockDirect,
-      lockApp,
     }),
     [
+      user,
       session,
       profile,
-      isLoading,
+      loading,
+      isAppLocked,
+      lockSettings,
+      signIn,
+      signUp,
+      signOut,
+      resetPassword,
+      deleteAccount,
+      updateProfileName,
+      refreshProfile,
+      unlockWithPin,
+      unlockWithPattern,
+      unlockWithBiometrics,
+      verifyPin,
+      verifyPattern,
+      unlockDirect,
       lockMethod,
       pinLength,
       hasPin,
       hasPattern,
       biometricAvailable,
-      isLocked,
       isAuthenticatingBiometrics,
-      signIn,
-      signUp,
-      resetPassword,
-      signOut,
-      deleteAccount,
-      refreshProfile,
-      updateProfileName,
-      configureBiometricLock,
       configurePinLock,
       configurePatternLock,
+      updateBiometricLock,
       disableAppLock,
-      verifyPin,
-      verifyPattern,
-      unlockWithBiometrics,
-      unlockDirect,
-      lockApp,
     ]
   );
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
-}
+  return (
+    <AuthContext.Provider value={value}>
+      {children}
+      {user && isAppLocked && lockSettings.enabled && <AppLockScreen />}
+    </AuthContext.Provider>
+  );
+};
 
-export function useAuth(): AuthContextValue {
-  const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth deve ser usado dentro de um AuthProvider');
+export const useAuth = (): AuthContextValue => {
+  const ctx = useContext(AuthContext);
+  if (!ctx) {
+    throw new Error('useAuth deve ser utilizado dentro de um AuthProvider');
   }
-  return context;
-}
+  return ctx;
+};

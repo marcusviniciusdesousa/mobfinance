@@ -2,11 +2,12 @@
   "expo": {
     "name": "MobFinance",
     "slug": "mobfinance",
-    "scheme": "mobfinance",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
+    "scheme": "mobfinance",
     "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
@@ -17,45 +18,31 @@
       "bundleIdentifier": "com.mobfinance.app"
     },
     "android": {
-      "package": "com.mobfinance.app",
       "adaptiveIcon": {
-        "backgroundColor": "#5E35B1",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "monochromeImage": "./assets/android-icon-monochrome.png",
+        "backgroundColor": "#5E35B1"
       },
-      "predictiveBackGestureEnabled": false,
-      "permissions": [
-        "android.permission.USE_BIOMETRIC",
-        "android.permission.USE_FINGERPRINT"
-      ]
+      "package": "com.mobfinance.app"
     },
     "web": {
-      "bundler": "metro",
-      "favicon": "./assets/favicon.png"
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro"
     },
     "plugins": [
-      "expo-sqlite",
-      "expo-secure-store",
       "expo-router",
-      "expo-status-bar",
+      "expo-font",
+      "expo-secure-store",
       [
         "expo-local-authentication",
         {
-          "faceIDPermission": "Desbloquear o MobFinance"
+          "faceIDPermission": "Permitir que o MobFinance utilize Face ID para desbloquear o aplicativo."
         }
-      ],
-      "expo-sharing"
+      ]
     ],
-    "extra": {
-      "router": {
-        "asyncRoutes": {
-          "web": true
-        }
-      },
-      "eas": {
-        "projectId": "0546d11d-eb10-4e67-bf71-5aef639a7dfb"
-      }
+    "experiments": {
+      "typedRoutes": true
     }
   }
 }

@@ -1,4 +1,5 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import {
   ActivityIndicator,
   Alert,
@@ -6,6 +7,7 @@ import {
   Modal,
   Platform,
   Pressable,
+  RefreshControl,
   ScrollView,
   Text,
   TextInput,
@@ -13,45 +15,21 @@ import {
 } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { ArrowLeft, Archive, Pencil, Plus, Search, X } from 'lucide-react-native';
 import {
-  ArrowLeft,
-  Archive,
-  Briefcase,
-  Car,
-  Coffee,
-  CreditCard,
-  Dumbbell,
-  Gamepad2,
-  Gift,
-  GraduationCap,
-  HeartPulse,
-  Home,
-  Plane,
-  Palette,
-  Pencil,
-  Plus,
-  PiggyBank,
-  ShoppingBag,
-  Smartphone,
-  Tag,
-  TrendingUp,
-  Utensils,
-  Wallet,
-  Wrench,
-  Wifi,
-  Zap,
-  DollarSign,
-  type LucideIcon,
-} from 'lucide-react-native';
-import {
-  createCategoryOffline,
+  createCategory,
   getAllCategoriesByUser,
-  toggleArchiveCategoryOffline,
-  updateCategoryOffline,
-} from '@/database/sqlite';
+  toggleArchiveCategory,
+  updateCategory,
+} from '@/services/supabaseRepository';
+import { getCategoryIcon } from '@/constants/categoryIcons';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
-import type { Category, CategoryType } from '@/types/database';
+import type { Category } from '@/types/database';
+
+type CategoryType = Category['type'];
+type CategoryTab = CategoryType | 'archived';
+type LoadMode = 'initial' | 'silent' | 'refresh';
 
 const ACTIVE_TAB_SHADOW = {
   shadowColor: '#000',
@@ -76,36 +54,45 @@ const CATEGORY_COLORS = [
   '#8D6E63',
 ];
 
-const CATEGORY_ICONS: { name: string; Icon: LucideIcon }[] = [
-  { name: 'Utensils', Icon: Utensils },
-  { name: 'Car', Icon: Car },
-  { name: 'Home', Icon: Home },
-  { name: 'ShoppingBag', Icon: ShoppingBag },
-  { name: 'HeartPulse', Icon: HeartPulse },
-  { name: 'GraduationCap', Icon: GraduationCap },
-  { name: 'Gamepad2', Icon: Gamepad2 },
-  { name: 'Plane', Icon: Plane },
-  { name: 'Zap', Icon: Zap },
-  { name: 'Wifi', Icon: Wifi },
-  { name: 'Smartphone', Icon: Smartphone },
-  { name: 'Briefcase', Icon: Briefcase },
-  { name: 'DollarSign', Icon: DollarSign },
-  { name: 'Gift', Icon: Gift },
-  { name: 'PiggyBank', Icon: PiggyBank },
-  { name: 'TrendingUp', Icon: TrendingUp },
-  { name: 'Wallet', Icon: Wallet },
-  { name: 'CreditCard', Icon: CreditCard },
-  { name: 'Coffee', Icon: Coffee },
-  { name: 'Dumbbell', Icon: Dumbbell },
-  { name: 'Wrench', Icon: Wrench },
-  { name: 'Tag', Icon: Tag },
+// Nomes das opções do seletor; a resolução do componente vem de `@/constants/categoryIcons`.
+const CATEGORY_ICON_NAMES = [
+  'Utensils',
+  'Car',
+  'Home',
+  'ShoppingBag',
+  'HeartPulse',
+  'GraduationCap',
+  'Gamepad2',
+  'Plane',
+  'Zap',
+  'Wifi',
+  'Smartphone',
+  'Briefcase',
+  'DollarSign',
+  'Gift',
+  'PiggyBank',
+  'TrendingUp',
+  'Wallet',
+  'CreditCard',
+  'Coffee',
+  'Dumbbell',
+  'Wrench',
+  'Tag',
 ];
 
-const CATEGORY_ICON_MAP = Object.fromEntries(
-  CATEGORY_ICONS.map(({ name, Icon }) => [name, Icon])
-) as Record<string, LucideIcon>;
+const TAB_OPTIONS: { label: string; value: CategoryTab }[] = [
+  { label: 'Despesas', value: 'expense' },
+  { label: 'Receitas', value: 'income' },
+  { label: 'Arquivadas', value: 'archived' },
+];
 
 type CategoryForm = { name: string; icon: string; color: string };
+
+const normalizeText = (value: string) =>
+  value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
 
 export default function CategoriesScreen() {
   const router = useRouter();
@@ -113,51 +100,71 @@ export default function CategoriesScreen() {
   const userId = user?.id;
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
-  const [categoryType, setCategoryType] = useState<CategoryType>('expense');
-  const [archivedView, setArchivedView] = useState(false);
-  const [categories, setCategories] = useState<Category[]>([]);
+  const [tab, setTab] = useState<CategoryTab>('expense');
+  const [query, setQuery] = useState('');
+  const [allCategories, setAllCategories] = useState<Category[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [editingCategory, setEditingCategory] = useState<Category | null>(null);
+  const hasLoadedRef = useRef(false);
 
-  const loadCategories = useCallback(() => {
-    if (!userId) {
-      setCategories([]);
-      setIsLoading(false);
-      return;
-    }
+  const categoryType: CategoryType = tab === 'income' ? 'income' : 'expense';
+  const archivedView = tab === 'archived';
 
-    setLoadError(null);
-    setIsLoading(true);
-    try {
-      setCategories(
-        archivedView
-          ? getAllCategoriesByUser(userId)
-          : getAllCategoriesByUser(userId, categoryType)
-      );
-    } catch {
-      setCategories([]);
-      setLoadError('Não foi possível carregar as categorias. Tente novamente.');
-    } finally {
-      setIsLoading(false);
-    }
-  }, [archivedView, categoryType, userId]);
+  // Carrega TODAS as categorias uma única vez (foco / reload); as abas filtram em memória.
+  const loadCategories = useCallback(
+    async (mode: LoadMode = 'initial') => {
+      if (!userId) {
+        setAllCategories([]);
+        setIsLoading(false);
+        setRefreshing(false);
+        return;
+      }
+
+      setLoadError(null);
+      if (mode === 'initial') setIsLoading(true);
+      if (mode === 'refresh') setRefreshing(true);
+      try {
+        setAllCategories(await getAllCategoriesByUser(userId));
+        hasLoadedRef.current = true;
+      } catch (error) {
+        setAllCategories([]);
+        setLoadError('Não foi possível carregar as categorias. Tente novamente.');
+        Alert.alert(
+          'Erro ao carregar categorias',
+          error instanceof Error ? error.message : 'Tente novamente.'
+        );
+      } finally {
+        setIsLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [userId]
+  );
 
   useFocusEffect(
     useCallback(() => {
-      loadCategories();
+      void loadCategories(hasLoadedRef.current ? 'silent' : 'initial');
     }, [loadCategories])
   );
-  const activeCategories = useMemo(
-    () => categories.filter((category) => !category.is_archived),
-    [categories]
-  );
-  const archivedCategories = useMemo(
-    () => categories.filter((category) => category.is_archived),
-    [categories]
-  );
-  const visibleCategories = archivedView ? archivedCategories : activeCategories;
+
+  useOnDataChangedWhenFocused(() => {
+    void loadCategories('silent');
+  });
+
+  const visibleCategories = useMemo(() => {
+    const base =
+      tab === 'archived'
+        ? allCategories.filter((category) => category.is_archived)
+        : allCategories.filter((category) => !category.is_archived && category.type === tab);
+    const normalizedQuery = normalizeText(query.trim());
+    if (!normalizedQuery) return base;
+    return base.filter((category) => normalizeText(category.name).includes(normalizedQuery));
+  }, [allCategories, tab, query]);
+
+  const hasSearch = query.trim().length > 0;
   const modalVisible = creating || editingCategory !== null;
 
   function closeEditor() {
@@ -165,14 +172,25 @@ export default function CategoriesScreen() {
     setEditingCategory(null);
   }
 
-  function saveCategory(values: CategoryForm): boolean {
+  async function saveCategory(values: CategoryForm): Promise<boolean> {
     if (!user?.id) return false;
+    if (!values.name.trim()) {
+      Alert.alert('Nome obrigatório', 'Informe o nome da categoria.');
+      return false;
+    }
     try {
       if (editingCategory) {
-        updateCategoryOffline(editingCategory.id, user.id, values);
+        await updateCategory({
+          id: editingCategory.id,
+          userId: user.id,
+          name: values.name,
+          icon: values.icon,
+          color: values.color,
+          parentId: editingCategory.parent_id,
+        });
       } else {
-        createCategoryOffline({
-          user_id: user.id,
+        await createCategory({
+          userId: user.id,
           name: values.name,
           type: categoryType,
           icon: values.icon,
@@ -180,7 +198,7 @@ export default function CategoriesScreen() {
         });
       }
       closeEditor();
-      loadCategories();
+      await loadCategories('silent');
       return true;
     } catch (error) {
       Alert.alert(
@@ -202,11 +220,11 @@ export default function CategoriesScreen() {
         { text: 'Cancelar', style: 'cancel' },
         {
           text: archive ? 'Arquivar' : 'Desarquivar',
-          onPress: () => {
+          onPress: async () => {
             if (!user?.id) return;
             try {
-              toggleArchiveCategoryOffline(category.id, user.id, archive);
-              loadCategories();
+              await toggleArchiveCategory(category.id, user.id, archive);
+              await loadCategories('silent');
             } catch (error) {
               Alert.alert(
                 'Não foi possível atualizar a categoria',
@@ -235,8 +253,7 @@ export default function CategoriesScreen() {
         <Text className="text-xl font-extrabold text-white">Categorias</Text>
         <Pressable
           onPress={() => {
-            if (archivedView) setCategoryType('expense');
-            setArchivedView(false);
+            if (archivedView) setTab('expense');
             setCreating(true);
           }}
           accessibilityLabel="Adicionar categoria"
@@ -248,26 +265,12 @@ export default function CategoriesScreen() {
 
       <View className="px-5 pt-5">
         <View className="flex-row rounded-2xl bg-slate-100 p-1 dark:bg-slate-800">
-          {([
-            { label: 'Despesas', value: 'expense' as const },
-            { label: 'Receitas', value: 'income' as const },
-            { label: 'Arquivadas', value: 'archived' as const },
-          ]).map((option) => {
-            const selected =
-              option.value === 'archived'
-                ? archivedView
-                : !archivedView && categoryType === option.value;
+          {TAB_OPTIONS.map((option) => {
+            const selected = tab === option.value;
             return (
               <Pressable
                 key={option.value}
-                onPress={() => {
-                  if (option.value === 'archived') {
-                    setArchivedView(true);
-                  } else {
-                    setCategoryType(option.value);
-                    setArchivedView(false);
-                  }
-                }}
+                onPress={() => setTab(option.value)}
                 accessibilityRole="tab"
                 accessibilityState={{ selected }}
                 className={`flex-1 items-center rounded-xl py-3 ${
@@ -288,12 +291,40 @@ export default function CategoriesScreen() {
             );
           })}
         </View>
+
+        <View className="mt-3 h-12 flex-row items-center rounded-2xl border border-slate-200 bg-card-light px-4 dark:border-slate-700 dark:bg-card-dark">
+          <Search size={18} color={colors.textMuted} />
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder="Buscar categoria"
+            placeholderTextColor={colors.textMuted}
+            accessibilityLabel="Buscar categoria"
+            autoCorrect={false}
+            returnKeyType="search"
+            className="flex-1 px-3 text-sm text-slate-900 dark:text-slate-100"
+          />
+          {hasSearch ? (
+            <Pressable onPress={() => setQuery('')} accessibilityLabel="Limpar busca" hitSlop={8}>
+              <X size={17} color={colors.textMuted} />
+            </Pressable>
+          ) : null}
+        </View>
       </View>
 
       <ScrollView
         className="flex-1"
         contentContainerStyle={{ padding: 20, paddingBottom: 112 }}
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void loadCategories('refresh')}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
       >
         {isLoading ? (
           <View className="items-center py-12">
@@ -302,7 +333,10 @@ export default function CategoriesScreen() {
         ) : loadError ? (
           <View className="items-center rounded-3xl bg-card-light px-5 py-8 dark:bg-card-dark">
             <Text className="text-center text-sm font-medium text-expense">{loadError}</Text>
-            <Pressable onPress={loadCategories} className="mt-4 rounded-full bg-primary/10 px-4 py-2">
+            <Pressable
+              onPress={() => void loadCategories('initial')}
+              className="mt-4 rounded-full bg-primary/10 px-4 py-2"
+            >
               <Text className="text-sm font-bold text-primary dark:text-primary-light">
                 Tentar novamente
               </Text>
@@ -311,24 +345,32 @@ export default function CategoriesScreen() {
         ) : visibleCategories.length === 0 ? (
           <Pressable
             onPress={() => {
-              if (!archivedView) setCreating(true);
+              if (!archivedView && !hasSearch) setCreating(true);
             }}
             className="items-center rounded-3xl border border-dashed border-slate-300 bg-card-light px-6 py-9 dark:border-slate-700 dark:bg-card-dark"
           >
             <View className="mb-3 h-12 w-12 items-center justify-center rounded-full bg-primary/10">
-              {archivedView ? (
+              {hasSearch ? (
+                <Search size={22} color={colors.primary} />
+              ) : archivedView ? (
                 <Archive size={22} color={colors.primary} />
               ) : (
                 <Plus size={22} color={colors.primary} />
               )}
             </View>
             <Text className="text-center text-base font-bold text-slate-900 dark:text-slate-100">
-              {archivedView ? 'Nenhuma categoria arquivada' : 'Nenhuma categoria cadastrada'}
+              {hasSearch
+                ? 'Nenhuma categoria encontrada'
+                : archivedView
+                  ? 'Nenhuma categoria arquivada'
+                  : 'Nenhuma categoria cadastrada'}
             </Text>
             <Text className="mt-1 text-center text-xs text-slate-500 dark:text-slate-400">
-              {archivedView
-                ? 'As categorias arquivadas aparecerão nesta lista.'
-                : `Toque para criar uma categoria de ${categoryType === 'expense' ? 'despesa' : 'receita'}.`}
+              {hasSearch
+                ? 'Tente buscar por outro nome.'
+                : archivedView
+                  ? 'As categorias arquivadas aparecerão nesta lista.'
+                  : `Toque para criar uma categoria de ${categoryType === 'expense' ? 'despesa' : 'receita'}.`}
             </Text>
           </Pressable>
         ) : (
@@ -366,7 +408,7 @@ function CategoryList({
   return (
     <View className="gap-3">
       {categories.map((category) => {
-        const Icon = CATEGORY_ICON_MAP[category.icon] ?? Tag;
+        const Icon = getCategoryIcon(category.icon);
         return (
           <View
             key={category.id}
@@ -377,19 +419,18 @@ function CategoryList({
                 className="h-[46px] w-[46px] items-center justify-center rounded-full"
                 style={{ backgroundColor: `${category.color}20` }}
               >
-                <Icon size={21} color={category.color} strokeWidth={2} />
+                {React.createElement(Icon, { size: 21, color: category.color, strokeWidth: 2 })}
               </View>
               <View className="ml-3 flex-1">
-                <Text className="text-base font-semibold text-slate-900 dark:text-slate-100" numberOfLines={1}>
+                <Text
+                  className="text-base font-semibold text-slate-900 dark:text-slate-100"
+                  numberOfLines={1}
+                >
                   {category.name}
                 </Text>
                 <View className="mt-1 self-start rounded-full bg-slate-100 px-2 py-0.5 dark:bg-slate-700">
                   <Text className="text-[10px] font-bold text-slate-600 dark:text-slate-300">
-                    {category.type === 'both'
-                      ? 'Receita e despesa'
-                      : category.type === 'income'
-                        ? 'Receita'
-                        : 'Despesa'}
+                    {category.type === 'income' ? 'Receita' : 'Despesa'}
                   </Text>
                 </View>
               </View>
@@ -403,15 +444,6 @@ function CategoryList({
               >
                 <Pencil size={14} color="#5E35B1" />
                 <Text className="text-xs font-bold text-primary dark:text-primary-light">Editar</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => onEdit(category)}
-                accessibilityRole="button"
-                accessibilityLabel={`Alterar cor ou ícone de ${category.name}`}
-                className="min-h-10 flex-1 flex-row items-center justify-center gap-1.5 rounded-xl bg-slate-100 px-2 dark:bg-slate-700"
-              >
-                <Palette size={15} color="#64748B" />
-                <Text className="text-xs font-bold text-slate-600 dark:text-slate-200">Cor/ícone</Text>
               </Pressable>
               <Pressable
                 onPress={() => onArchive(category)}
@@ -443,7 +475,7 @@ function CategoryEditorModal({
   initialCategory: Category | null;
   defaultColor: string;
   onClose: () => void;
-  onSave: (values: CategoryForm) => boolean;
+  onSave: (values: CategoryForm) => Promise<boolean>;
 }) {
   const { colors } = useAppTheme();
   const [name, setName] = useState(initialCategory?.name ?? '');
@@ -451,12 +483,15 @@ function CategoryEditorModal({
   const [color, setColor] = useState(initialCategory?.color ?? defaultColor);
   const [isSaving, setIsSaving] = useState(false);
 
-  function handleSave() {
+  const PreviewIcon = getCategoryIcon(icon);
+  // Mantém o ícone atual visível mesmo que ele não esteja na grade padrão.
+  const iconNames = CATEGORY_ICON_NAMES.includes(icon) ? CATEGORY_ICON_NAMES : [icon, ...CATEGORY_ICON_NAMES];
+
+  async function handleSave() {
+    if (isSaving) return;
     setIsSaving(true);
     try {
-      if (onSave({ name, icon, color })) {
-        return;
-      }
+      await onSave({ name, icon, color });
     } finally {
       setIsSaving(false);
     }
@@ -483,7 +518,7 @@ function CategoryEditorModal({
                 className="h-11 w-11 items-center justify-center rounded-full"
                 style={{ backgroundColor: color }}
               >
-                {React.createElement(CATEGORY_ICON_MAP[icon] ?? Tag, {
+                {React.createElement(PreviewIcon, {
                   size: 20,
                   color: '#FFFFFF',
                   strokeWidth: 2,
@@ -534,7 +569,8 @@ function CategoryEditorModal({
               Ícone
             </Text>
             <View className="mb-5 flex-row flex-wrap justify-between gap-y-2">
-              {CATEGORY_ICONS.map(({ name: iconName, Icon }) => {
+              {iconNames.map((iconName) => {
+                const OptionIcon = getCategoryIcon(iconName);
                 const selected = icon === iconName;
                 return (
                   <Pressable
@@ -545,18 +581,18 @@ function CategoryEditorModal({
                       selected ? 'bg-primary' : 'bg-card-light dark:bg-card-dark'
                     }`}
                   >
-                    <Icon
-                      size={20}
-                      color={selected ? '#FFFFFF' : colors.textMuted}
-                      strokeWidth={2}
-                    />
+                    {React.createElement(OptionIcon, {
+                      size: 20,
+                      color: selected ? '#FFFFFF' : colors.textMuted,
+                      strokeWidth: 2,
+                    })}
                   </Pressable>
                 );
               })}
             </View>
 
             <Pressable
-              onPress={handleSave}
+              onPress={() => void handleSave()}
               disabled={isSaving}
               className="items-center rounded-2xl bg-primary py-3.5 active:opacity-80"
             >

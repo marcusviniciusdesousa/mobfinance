@@ -1,5 +1,7 @@
 import { Platform } from 'react-native';
+import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
+import type { AppLockType } from '@/types/database';
 
 export type LockMethod = 'none' | 'biometric' | 'pin' | 'pattern';
 
@@ -210,18 +212,7 @@ function legacyHashSecret(secret: string): string {
 }
 
 function generateRandomHexSalt(byteLength = 16): string {
-  const bytes = new Uint8Array(byteLength);
-  const globalCrypto = (
-    globalThis as { crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array } }
-  ).crypto;
-
-  if (typeof globalCrypto?.getRandomValues === 'function') {
-    globalCrypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < byteLength; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
+  const bytes = Crypto.getRandomBytes(byteLength);
 
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -483,4 +474,95 @@ export async function setHideBalancesPreference(
 ): Promise<void> {
   const keys = buildScopedKeys(userId);
   await setItem(keys.hideBalances, hidden ? 'true' : 'false');
+}
+
+// ---------------------------------------------------------------------------
+// API de alto nível consumida pelo AuthProvider (PIN/padrão + flag biométrica)
+// ---------------------------------------------------------------------------
+
+export interface AppLockSettings {
+  enabled: boolean;
+  type: AppLockType;
+  biometricEnabled: boolean;
+  updatedAt: string | null;
+  pinLength?: 4 | 6;
+}
+
+const extKey = (userId: string, suffix: string): string =>
+  `mobfinance.lock_ext.${userId.replace(/[^a-zA-Z0-9._-]/g, '_')}.${suffix}`;
+
+async function stampLockMeta(userId: string, biometricEnabled: boolean): Promise<void> {
+  await Promise.all([
+    setItem(extKey(userId, 'biometric'), biometricEnabled ? 'true' : 'false'),
+    setItem(extKey(userId, 'updated_at'), new Date().toISOString()),
+  ]);
+}
+
+export async function getAppLockSettings(userId: string): Promise<AppLockSettings> {
+  const [config, biometricRaw, updatedAt] = await Promise.all([
+    getAppLockConfig(userId),
+    getItem(extKey(userId, 'biometric')),
+    getItem(extKey(userId, 'updated_at')),
+  ]);
+
+  const type: AppLockType =
+    config.method === 'pin' && config.hasPin
+      ? 'pin'
+      : config.method === 'pattern' && config.hasPattern
+        ? 'pattern'
+        : 'none';
+
+  return {
+    enabled: type !== 'none',
+    type,
+    biometricEnabled: type !== 'none' && biometricRaw === 'true',
+    updatedAt,
+    pinLength: config.pinLength,
+  };
+}
+
+export async function enablePinLock(
+  userId: string,
+  pin: string,
+  biometricEnabled: boolean
+): Promise<AppLockSettings> {
+  await savePinSecret(pin, userId);
+  await saveLockMethod('pin', userId);
+  await stampLockMeta(userId, biometricEnabled);
+  return getAppLockSettings(userId);
+}
+
+export async function enablePatternLock(
+  userId: string,
+  pattern: number[],
+  biometricEnabled: boolean
+): Promise<AppLockSettings> {
+  await savePatternSecret(pattern, userId);
+  await saveLockMethod('pattern', userId);
+  await stampLockMeta(userId, biometricEnabled);
+  return getAppLockSettings(userId);
+}
+
+export async function setBiometricEnabled(
+  userId: string,
+  enabled: boolean
+): Promise<AppLockSettings> {
+  await stampLockMeta(userId, enabled);
+  return getAppLockSettings(userId);
+}
+
+export async function clearAppLockSettings(userId: string): Promise<void> {
+  await clearAllAppLockSecrets(userId);
+  await Promise.all([
+    deleteItem(extKey(userId, 'biometric')),
+    deleteItem(extKey(userId, 'updated_at')),
+  ]);
+}
+
+export function verifyPinLock(userId: string, pin: string): Promise<boolean> {
+  return verifyPinSecret(pin, userId);
+}
+
+export function verifyPatternLock(userId: string, pattern: number[]): Promise<boolean> {
+  return verifyPatternSecret(pattern, userId);
 }

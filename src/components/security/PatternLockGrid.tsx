@@ -1,6 +1,11 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { View } from 'react-native';
-import { GestureDetector, usePanGesture } from 'react-native-gesture-handler';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withTiming,
+} from 'react-native-reanimated';
 import Svg, { Circle, Line } from 'react-native-svg';
 import { useAppTheme } from '@/theme/ThemeProvider';
 
@@ -45,6 +50,23 @@ export function PatternLockGrid({
   const [selectedNodes, setSelectedNodes] = useState<number[]>([]);
   const [pointer, setPointer] = useState<Point | null>(null);
   const activeNodesRef = useRef<number[]>([]);
+  const shakeX = useSharedValue(0);
+
+  useEffect(() => {
+    if (error) {
+      shakeX.value = withSequence(
+        withTiming(-10, { duration: 45 }),
+        withTiming(10, { duration: 45 }),
+        withTiming(-8, { duration: 45 }),
+        withTiming(8, { duration: 45 }),
+        withTiming(0, { duration: 45 })
+      );
+    }
+  }, [error, shakeX]);
+
+  const gridStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: shakeX.value }],
+  }));
 
   const nodeCenters = useMemo<Point[]>(() => {
     const padding = size * 0.16;
@@ -113,30 +135,33 @@ export function PatternLockGrid({
     }, 220);
   }, [onComplete]);
 
-  const panGesture = usePanGesture({
-    minDistance: 0,
-    runOnJS: true,
-    enabled: !disabled,
-    onBegin: (event) => {
-      handleBegin(event.x, event.y);
-    },
-    onUpdate: (event) => {
-      trySelectNodeAt(event.x, event.y);
-    },
-    onFinalize: () => {
-      handleFinalize();
-    },
-  });
+  const panGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .minDistance(0)
+        .runOnJS(true)
+        .enabled(!disabled)
+        .onBegin((event) => {
+          handleBegin(event.x, event.y);
+        })
+        .onUpdate((event) => {
+          trySelectNodeAt(event.x, event.y);
+        })
+        .onFinalize(() => {
+          handleFinalize();
+        }),
+    [disabled, handleBegin, trySelectNodeAt, handleFinalize]
+  );
 
-  const strokeColor = error ? '#EF4444' : '#7E57C2';
-  const activeColor = error ? '#EF4444' : '#5E35B1';
+  const strokeColor = error ? colors.expense : colors.primaryLight;
+  const activeColor = error ? colors.expense : colors.primary;
   const lastNode =
     selectedNodes.length > 0 ? nodeCenters[selectedNodes[selectedNodes.length - 1]] : null;
 
   return (
     <GestureDetector gesture={panGesture}>
-      <View
-        style={{ width: size, height: size }}
+      <Animated.View
+        style={[{ width: size, height: size }, gridStyle]}
         className="items-center justify-center rounded-3xl bg-card-light/60 dark:bg-card-dark/60"
       >
         <Svg width={size} height={size}>
@@ -197,7 +222,7 @@ export function PatternLockGrid({
             );
           })}
         </Svg>
-      </View>
+      </Animated.View>
     </GestureDetector>
   );
 }

@@ -10,12 +10,10 @@ import {
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import * as LocalAuthentication from 'expo-local-authentication';
 import {
-  AlertCircle,
   ArrowLeft,
   Check,
-  Cloud,
-  CloudOff,
   DatabaseBackup,
   Download,
   FileSpreadsheet,
@@ -23,7 +21,6 @@ import {
   Grid3X3,
   Hash,
   Moon,
-  RefreshCw,
   RotateCcw,
   Shield,
   ShieldOff,
@@ -35,6 +32,7 @@ import {
 import { PatternLockGrid } from '@/components/security/PatternLockGrid';
 import { PinPad } from '@/components/security/PinPad';
 import { useAuth } from '@/services/auth/AuthProvider';
+import { notifyDataChanged } from '@/services/dataRefresh';
 import {
   exportFullBackupFile,
   pickAndImportMobillsCsv,
@@ -43,12 +41,13 @@ import {
 import {
   isWeakPin,
   setHideBalancesPreference,
-  type LockMethod,
 } from '@/services/security/appLockStorage';
-import { syncEngine, type SyncStatusSnapshot } from '@/services/syncEngine';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type { ThemeMode } from '@/types/database';
-import { clearAllUserRecordsOffline } from '@/database/sqlite';
+import { clearAllUserRecords } from '@/services/supabaseRepository';
+
+type LockMethod = 'none' | 'pin' | 'pattern';
+type BiometricStatus = 'checking' | 'available' | 'not_enrolled' | 'unavailable';
 
 const THEME_OPTIONS: { label: string; value: ThemeMode; Icon: typeof Sun }[] = [
   { label: 'Claro', value: 'light', Icon: Sun },
@@ -56,41 +55,43 @@ const THEME_OPTIONS: { label: string; value: ThemeMode; Icon: typeof Sun }[] = [
   { label: 'Sistema', value: 'system', Icon: Smartphone },
 ];
 
-function formatSyncTimestamp(iso: string | null): string {
-  if (!iso) return 'Ainda não sincronizado nesta sessão';
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleTimeString('pt-BR', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+function getBiometricAvailabilityText(status: BiometricStatus): string {
+  switch (status) {
+    case 'available':
+      return 'Biometria disponível neste aparelho';
+    case 'not_enrolled':
+      return 'Nenhuma biometria cadastrada neste aparelho';
+    case 'unavailable':
+      return 'Biometria indisponível neste aparelho';
+    default:
+      return 'Verificando biometria do aparelho...';
+  }
 }
 
 export default function SettingsScreen() {
   const {
     user,
-    lockMethod,
-    hasPin,
-    hasPattern,
+    lockSettings,
     refreshProfile,
-    configureBiometricLock,
+    updateBiometricLock,
     configurePinLock,
     configurePatternLock,
     disableAppLock,
-    lockApp,
   } = useAuth();
+  const lockMethod: LockMethod =
+    lockSettings.enabled && (lockSettings.type === 'pin' || lockSettings.type === 'pattern')
+      ? lockSettings.type
+      : 'none';
+  const hasPin = lockMethod === 'pin';
+  const hasPattern = lockMethod === 'pattern';
   const { themeMode, setThemeMode, colors } = useAppTheme();
   const router = useRouter();
   const params = useLocalSearchParams<{ action?: string }>();
   const handledActionRef = useRef<string | null>(null);
 
-  const [syncSnapshot, setSyncSnapshot] = useState<SyncStatusSnapshot>(() =>
-    syncEngine.getSnapshot()
-  );
-  const [syncingNow, setSyncingNow] = useState(false);
   const [clearingRecords, setClearingRecords] = useState(false);
   const [migratingAction, setMigratingAction] = useState<'csv' | 'export' | 'restore' | null>(null);
+  const [biometricStatus, setBiometricStatus] = useState<BiometricStatus>('checking');
 
   // Estado do Modal de Configuração de PIN
   const [pinModalVisible, setPinModalVisible] = useState(false);
@@ -108,9 +109,25 @@ export default function SettingsScreen() {
   const [patternError, setPatternError] = useState(false);
   const [patternHint, setPatternHint] = useState('Desenhe um padrão conectando ao menos 4 pontos');
 
+  // Disponibilidade de biometria no dispositivo
   useEffect(() => {
-    const unsubscribe = syncEngine.subscribe(setSyncSnapshot);
-    return unsubscribe;
+    let active = true;
+    (async () => {
+      try {
+        const hasHardware = await LocalAuthentication.hasHardwareAsync();
+        if (!hasHardware) {
+          if (active) setBiometricStatus('unavailable');
+          return;
+        }
+        const enrolled = await LocalAuthentication.isEnrolledAsync();
+        if (active) setBiometricStatus(enrolled ? 'available' : 'not_enrolled');
+      } catch {
+        if (active) setBiometricStatus('unavailable');
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleImportMobillsCsv = useCallback(async () => {
@@ -120,13 +137,12 @@ export default function SettingsScreen() {
       const summary = await pickAndImportMobillsCsv(user.id);
       if (!summary) return;
 
-      void syncEngine.syncPendingQueue();
+      notifyDataChanged();
 
       Alert.alert(
         'Importação concluída!',
-        `Lidas: ${summary.totalRowsRead} linhas\n` +
-          `Importadas: ${summary.importedTransactions} transações\n` +
-          `Duplicadas ignoradas: ${summary.skippedDuplicates}\n` +
+        `Importadas: ${summary.importedCount} transações\n` +
+          `Linhas ignoradas (inválidas): ${summary.skippedCount}\n` +
           `Contas criadas: ${summary.createdAccounts}\n` +
           `Categorias criadas: ${summary.createdCategories}`
       );
@@ -157,28 +173,54 @@ export default function SettingsScreen() {
 
   useEffect(() => {
     const action = typeof params.action === 'string' ? params.action : null;
-    if (!action || !user?.id || handledActionRef.current === action) return;
+
+    if (!action) {
+      // Parâmetro limpo: permite que o mesmo deep link seja disparado novamente no futuro.
+      handledActionRef.current = null;
+      return;
+    }
+    if (!user?.id || handledActionRef.current === action) return;
     handledActionRef.current = action;
+
+    // Consome o parâmetro para não reexecutar ao voltar/rerenderizar a tela.
+    router.setParams({ action: undefined });
 
     if (action === 'import-csv') {
       void handleImportMobillsCsv();
     } else if (action === 'export-backup') {
       void handleExportBackup();
     }
-  }, [params.action, user?.id, handleImportMobillsCsv, handleExportBackup]);
+  }, [params.action, user?.id, router, handleImportMobillsCsv, handleExportBackup]);
 
-  async function handleSelectLockMethod(method: LockMethod) {
-    if (method === 'none') {
-      await disableAppLock();
+  async function handleToggleBiometric() {
+    if (!lockSettings.biometricEnabled && biometricStatus !== 'available') {
+      Alert.alert(
+        'Biometria',
+        biometricStatus === 'not_enrolled'
+          ? 'Cadastre uma digital ou reconhecimento facial nas configurações do aparelho para usar este recurso.'
+          : biometricStatus === 'checking'
+            ? 'Verificando a disponibilidade da biometria. Tente novamente em instantes.'
+            : 'Este aparelho não possui hardware de biometria compatível.'
+      );
       return;
     }
 
-    if (method === 'biometric') {
-      const { error } = await configureBiometricLock();
-      if (error) {
-        Alert.alert('Biometria', error);
-      } else {
-        Alert.alert('Segurança ativada', 'Bloqueio por biometria / senha do aparelho ativado.');
+    try {
+      await updateBiometricLock(!lockSettings.biometricEnabled);
+    } catch (error) {
+      Alert.alert('Biometria', error instanceof Error ? error.message : 'Tente novamente.');
+    }
+  }
+
+  async function handleSelectLockMethod(method: LockMethod) {
+    if (method === 'none') {
+      try {
+        await disableAppLock();
+      } catch (error) {
+        Alert.alert(
+          'Não foi possível desativar o bloqueio',
+          error instanceof Error ? error.message : 'Tente novamente.'
+        );
       }
       return;
     }
@@ -231,12 +273,13 @@ export default function SettingsScreen() {
       return;
     }
 
-    const { error } = await configurePinLock(pin);
-    setPinModalVisible(false);
-    if (error) {
-      Alert.alert('Erro ao salvar PIN', error);
-    } else {
+    try {
+      await configurePinLock(pin, lockSettings.biometricEnabled);
+      setPinModalVisible(false);
       Alert.alert('PIN configurado', `Bloqueio por PIN de ${pin.length} dígitos ativado.`);
+    } catch (error) {
+      setPinModalVisible(false);
+      Alert.alert('Erro ao salvar PIN', error instanceof Error ? error.message : 'Tente novamente.');
     }
   }
 
@@ -266,46 +309,13 @@ export default function SettingsScreen() {
       return;
     }
 
-    const { error } = await configurePatternLock(pattern);
-    setPatternModalVisible(false);
-    if (error) {
-      Alert.alert('Erro ao salvar padrão', error);
-    } else {
-      Alert.alert('Padrão configurado', 'Bloqueio por desenho na grade 3x3 ativado.');
-    }
-  }
-
-  async function handleForceSync() {
-    if (!user?.id) return;
-    setSyncingNow(true);
     try {
-      const pushResult = await syncEngine.syncPendingQueue(true);
-      const pullResult = await syncEngine.pullFromSupabase(user.id);
-      const snapshot = syncEngine.getSnapshot();
-
-      if (!snapshot.isOnline) {
-        Alert.alert(
-          'Sem conexão',
-          'Você está offline no momento. Suas alterações serão enviadas automaticamente ao reconectar.'
-        );
-        return;
-      }
-
-      if (snapshot.lastError || pushResult.failed > 0) {
-        Alert.alert(
-          'Sincronização incompleta',
-          snapshot.lastError ??
-            'Alguns dados não puderam ser enviados agora. Verifique sua conexão ou tente novamente em instantes.'
-        );
-        return;
-      }
-
-      Alert.alert(
-        'Tudo sincronizado',
-        `Enviados: ${pushResult.synced} • Atualizados da nuvem: ${pullResult.pulled}.`
-      );
-    } finally {
-      setSyncingNow(false);
+      await configurePatternLock(pattern, lockSettings.biometricEnabled);
+      setPatternModalVisible(false);
+      Alert.alert('Padrão configurado', 'Bloqueio por desenho na grade 3x3 ativado.');
+    } catch (error) {
+      setPatternModalVisible(false);
+      Alert.alert('Erro ao salvar padrão', error instanceof Error ? error.message : 'Tente novamente.');
     }
   }
 
@@ -313,7 +323,7 @@ export default function SettingsScreen() {
     if (!user?.id) return;
     Alert.alert(
       'Restaurar Backup Completo',
-      'Os registros do arquivo de backup serão mesclados/atualizados no banco local e enviados para a nuvem. Deseja continuar?',
+      'Os registros do arquivo de backup serão mesclados/atualizados na sua conta na nuvem. Deseja continuar?',
       [
         { text: 'Cancelar', style: 'cancel' },
         {
@@ -324,13 +334,14 @@ export default function SettingsScreen() {
               const summary = await pickAndRestoreFullBackup(user.id);
               if (!summary) return;
 
-              void syncEngine.syncPendingQueue();
+              notifyDataChanged();
 
               Alert.alert(
                 'Backup restaurado!',
-                `Contas: ${summary.accounts} • Categorias: ${summary.categories}\n` +
-                  `Transações: ${summary.transactions} • Cartões: ${summary.creditCards}\n` +
-                  `Faturas: ${summary.invoices} • Objetivos: ${summary.goals}`
+                `Contas: ${summary.accountsCount} • Categorias: ${summary.categoriesCount}\n` +
+                  `Transações: ${summary.transactionsCount} • Cartões: ${summary.cardsCount}\n` +
+                  `Compras no cartão: ${summary.cardTransactionsCount} • Orçamentos: ${summary.budgetsCount}\n` +
+                  `Objetivos: ${summary.goalsCount}`
               );
             } catch (err) {
               Alert.alert(
@@ -352,7 +363,7 @@ export default function SettingsScreen() {
 
     Alert.alert(
       'Limpar todos os registros?',
-      'Todos os lançamentos, contas, cartões, faturas, categorias, metas, orçamentos e marcadores serão removidos permanentemente do dispositivo e da nuvem, deixando o app como um novo usuário. Deseja continuar?',
+      'Todos os lançamentos, contas, cartões, faturas, categorias, metas, orçamentos e marcadores serão removidos permanentemente da nuvem, deixando o app como um novo usuário. Deseja continuar?',
       [
         { text: 'Cancelar', style: 'cancel' },
         {
@@ -362,24 +373,17 @@ export default function SettingsScreen() {
             void (async () => {
               setClearingRecords(true);
               try {
-                clearAllUserRecordsOffline(currentUserId);
-                refreshProfile();
+                await clearAllUserRecords(currentUserId);
                 await setHideBalancesPreference(false, currentUserId);
-                const pushResult = await syncEngine.syncPendingQueue();
-                const snapshot = syncEngine.getSnapshot();
-
-                if (!snapshot.isOnline || snapshot.pendingCount > 0 || pushResult.failed > 0) {
-                  Alert.alert(
-                    'Registros limpos localmente',
-                    'Os dados foram removidos deste aparelho e a exclusão na nuvem será concluída automaticamente assim que houver conexão estável (não saia da conta enquanto houver itens pendentes).'
-                  );
-                } else {
-                  Alert.alert(
-                    'Registros limpos',
-                    'Todos os dados foram removidos do dispositivo e da nuvem com sucesso.'
-                  );
-                }
+                await refreshProfile();
+                notifyDataChanged();
+                Alert.alert(
+                  'Registros limpos',
+                  'Todos os dados foram removidos da sua conta com sucesso.'
+                );
               } catch (error) {
+                // Mesmo em falha parcial, atualiza as telas para refletir o estado real da nuvem.
+                notifyDataChanged();
                 Alert.alert(
                   'Não foi possível limpar os registros',
                   error instanceof Error ? error.message : 'Tente novamente.'
@@ -408,12 +412,6 @@ export default function SettingsScreen() {
       Icon: ShieldOff,
     },
     {
-      id: 'biometric',
-      title: 'Biometria nativa',
-      subtitle: 'Digital, reconhecimento facial ou senha do aparelho',
-      Icon: Fingerprint,
-    },
-    {
       id: 'pin',
       title: 'PIN numérico',
       subtitle: 'Senha numérica customizada de 4 ou 6 dígitos',
@@ -429,19 +427,7 @@ export default function SettingsScreen() {
     },
   ];
 
-  const syncStatusLabel = syncSnapshot.isSyncing
-    ? 'Sincronizando agora...'
-    : !syncSnapshot.isOnline
-      ? 'Offline (fila salva localmente)'
-      : syncSnapshot.pendingCount > 0
-        ? `${syncSnapshot.pendingCount} alteração(ões) na fila`
-        : 'Conectado e atualizado';
-
-  const syncStatusColor = syncSnapshot.lastError
-    ? '#EF4444'
-    : !syncSnapshot.isOnline || syncSnapshot.pendingCount > 0
-      ? '#F59E0B'
-      : '#26A69A';
+  const biometricBlocked = !lockSettings.biometricEnabled && biometricStatus !== 'available';
 
   return (
     <SafeAreaView className="flex-1 bg-background-light dark:bg-background-dark">
@@ -451,7 +437,7 @@ export default function SettingsScreen() {
           onPress={() => router.back()}
           className="flex-row items-center gap-1.5 rounded-full bg-card-light px-3 py-2 shadow-xs active:opacity-80 dark:bg-card-dark"
         >
-          <ArrowLeft size={18} color="#5E35B1" />
+          <ArrowLeft size={18} color={colors.primary} />
           <Text className="text-sm font-semibold text-primary dark:text-primary-light">
             Voltar
           </Text>
@@ -489,7 +475,7 @@ export default function SettingsScreen() {
                       : 'border-slate-200 bg-background-light dark:border-slate-700 dark:bg-background-dark'
                   }`}
                 >
-                  <Icon size={18} color={selected ? '#5E35B1' : colors.textMuted} />
+                  <Icon size={18} color={selected ? colors.primary : colors.textMuted} />
                   <Text
                     className={`mt-1.5 text-xs font-bold ${
                       selected
@@ -519,16 +505,6 @@ export default function SettingsScreen() {
                 Protege o acesso ao abrir ou voltar do segundo plano
               </Text>
             </View>
-            {lockMethod !== 'none' ? (
-              <Pressable
-                onPress={lockApp}
-                className="rounded-full bg-primary/10 px-3 py-1.5 active:opacity-75"
-              >
-                <Text className="text-xs font-bold text-primary dark:text-primary-light">
-                  Testar
-                </Text>
-              </Pressable>
-            ) : null}
           </View>
 
           <View className="gap-2.5">
@@ -579,76 +555,49 @@ export default function SettingsScreen() {
                 </Pressable>
               );
             })}
-          </View>
-        </View>
 
-        {/* Sincronização Manual e Diagnóstico */}
-        <View
-          className="rounded-3xl bg-card-light p-5 shadow-sm dark:bg-card-dark"
-          style={{ borderWidth: 1, borderColor: colors.border }}
-        >
-          <View className="mb-3 flex-row items-center gap-3">
-            <View
-              className="h-10 w-10 items-center justify-center rounded-xl"
-              style={{ backgroundColor: `${syncStatusColor}22` }}
-            >
-              {syncSnapshot.isOnline ? (
-                <Cloud size={20} color={syncStatusColor} />
-              ) : (
-                <CloudOff size={20} color={syncStatusColor} />
-              )}
-            </View>
-            <View className="flex-1">
-              <Text className="text-base font-bold text-slate-900 dark:text-slate-100">
-                Sincronização em Nuvem
-              </Text>
-              <Text className="text-xs font-semibold" style={{ color: syncStatusColor }}>
-                {syncStatusLabel}
-              </Text>
-            </View>
-          </View>
-
-          <View className="mb-4 rounded-2xl bg-background-light px-3.5 py-2.5 dark:bg-background-dark">
-            <View className="flex-row items-center justify-between py-1">
-              <Text className="text-xs text-slate-500 dark:text-slate-400">
-                Pendentes na fila:
-              </Text>
-              <Text className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                {syncSnapshot.pendingCount}
-              </Text>
-            </View>
-            <View className="flex-row items-center justify-between py-1">
-              <Text className="text-xs text-slate-500 dark:text-slate-400">
-                Última sincronização:
-              </Text>
-              <Text className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                {formatSyncTimestamp(syncSnapshot.lastSyncedAt)}
-              </Text>
-            </View>
-            {syncSnapshot.lastError ? (
-              <View className="mt-1.5 flex-row items-start gap-1.5 border-t border-slate-200 pt-2 dark:border-slate-700">
-                <AlertCircle size={14} color="#EF4444" />
-                <Text className="flex-1 text-[11px] font-medium text-expense">
-                  {syncSnapshot.lastError}
-                </Text>
-              </View>
+            {lockMethod !== 'none' ? (
+              <Pressable
+                onPress={() => void handleToggleBiometric()}
+                accessibilityState={{ disabled: biometricBlocked }}
+                style={{ opacity: biometricBlocked ? 0.6 : 1 }}
+                className={`flex-row items-center justify-between rounded-2xl border p-3.5 ${
+                  lockSettings.biometricEnabled
+                    ? 'border-primary bg-primary/10'
+                    : 'border-slate-200 bg-background-light dark:border-slate-700 dark:bg-background-dark'
+                }`}
+              >
+                <View className="flex-1 flex-row items-center gap-3 pr-2">
+                  <View
+                    className={`h-10 w-10 items-center justify-center rounded-xl ${
+                      lockSettings.biometricEnabled
+                        ? 'bg-primary'
+                        : 'bg-slate-200/70 dark:bg-slate-800'
+                    }`}
+                  >
+                    <Fingerprint
+                      size={18}
+                      color={lockSettings.biometricEnabled ? '#FFFFFF' : colors.textMuted}
+                    />
+                  </View>
+                  <View className="flex-1">
+                    <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      Desbloquear com biometria
+                    </Text>
+                    <Text className="text-xs text-slate-500 dark:text-slate-400">
+                      {getBiometricAvailabilityText(biometricStatus)} • Digital ou reconhecimento
+                      facial como alternativa ao {lockMethod === 'pin' ? 'PIN' : 'padrão'}
+                    </Text>
+                  </View>
+                </View>
+                {lockSettings.biometricEnabled ? (
+                  <View className="h-6 w-6 items-center justify-center rounded-full bg-primary">
+                    <Check size={14} color="#FFFFFF" />
+                  </View>
+                ) : null}
+              </Pressable>
             ) : null}
           </View>
-
-          <Pressable
-            onPress={() => void handleForceSync()}
-            disabled={syncingNow || clearingRecords}
-            className="flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-3.5 active:opacity-85"
-          >
-            {syncingNow ? (
-              <ActivityIndicator color="#FFFFFF" />
-            ) : (
-              <>
-                <RefreshCw size={18} color="#FFFFFF" />
-                <Text className="text-sm font-bold text-white">Forçar Sincronização</Text>
-              </>
-            )}
-          </Pressable>
         </View>
 
         {/* Migração & Backup Completo */}
@@ -658,7 +607,7 @@ export default function SettingsScreen() {
         >
           <View className="mb-4 flex-row items-center gap-3">
             <View className="h-10 w-10 items-center justify-center rounded-xl bg-primary/15">
-              <DatabaseBackup size={20} color="#5E35B1" />
+              <DatabaseBackup size={20} color={colors.primary} />
             </View>
             <View className="flex-1">
               <Text className="text-base font-bold text-slate-900 dark:text-slate-100">
@@ -695,10 +644,10 @@ export default function SettingsScreen() {
                 className="flex-1 flex-row items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-background-light py-3 active:opacity-80 dark:border-slate-700 dark:bg-background-dark"
               >
                 {migratingAction === 'export' ? (
-                  <ActivityIndicator color="#5E35B1" />
+                  <ActivityIndicator color={colors.primary} />
                 ) : (
                   <>
-                    <Download size={16} color="#5E35B1" />
+                    <Download size={16} color={colors.primary} />
                     <Text className="text-xs font-bold text-primary dark:text-primary-light">
                       Exportar Backup
                     </Text>
@@ -712,10 +661,10 @@ export default function SettingsScreen() {
                 className="flex-1 flex-row items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-background-light py-3 active:opacity-80 dark:border-slate-700 dark:bg-background-dark"
               >
                 {migratingAction === 'restore' ? (
-                  <ActivityIndicator color="#26A69A" />
+                  <ActivityIndicator color={colors.income} />
                 ) : (
                   <>
-                    <Upload size={16} color="#26A69A" />
+                    <Upload size={16} color={colors.income} />
                     <Text className="text-xs font-bold text-slate-700 dark:text-slate-200">
                       Restaurar Backup
                     </Text>
@@ -728,19 +677,19 @@ export default function SettingsScreen() {
 
         <Pressable
           onPress={handleClearAllRecords}
-          disabled={clearingRecords || syncingNow}
+          disabled={clearingRecords}
           className="mt-5 flex-row items-center justify-center gap-2 rounded-2xl border border-expense/40 bg-expense/10 py-4 active:opacity-80 disabled:opacity-60"
         >
           {clearingRecords ? (
             <>
-              <ActivityIndicator color="#EF4444" />
+              <ActivityIndicator color={colors.expense} />
               <Text className="text-sm font-bold text-expense">
-                Limpando dispositivo e nuvem...
+                Limpando registros...
               </Text>
             </>
           ) : (
             <>
-              <RotateCcw size={18} color="#EF4444" />
+              <RotateCcw size={18} color={colors.expense} />
               <Text className="text-sm font-bold text-expense">Limpar todos os registros</Text>
             </>
           )}

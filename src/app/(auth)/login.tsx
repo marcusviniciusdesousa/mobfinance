@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -9,15 +9,19 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import Animated, { FadeInDown } from 'react-native-reanimated';
 import { Link } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Eye, EyeOff, KeyRound, Lock, Mail, Wallet } from 'lucide-react-native';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
+import { translateAuthError } from '@/utils/authErrors';
 
 export default function LoginScreen() {
   const { signIn, resetPassword } = useAuth();
   const { colors } = useAppTheme();
+
+  const passwordInputRef = useRef<TextInput>(null);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -28,6 +32,7 @@ export default function LoginScreen() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   async function handleLogin() {
+    if (submitting) return;
     setErrorMessage(null);
     setSuccessMessage(null);
 
@@ -38,16 +43,16 @@ export default function LoginScreen() {
 
     setSubmitting(true);
     try {
-      const { error } = await signIn(email, password);
-      if (error) {
-        setErrorMessage(error);
-      }
+      await signIn(email, password);
+    } catch (error) {
+      setErrorMessage(translateAuthError(error as Error));
     } finally {
       setSubmitting(false);
     }
   }
 
   async function handleResetPassword() {
+    if (submitting) return;
     setErrorMessage(null);
     setSuccessMessage(null);
 
@@ -58,14 +63,20 @@ export default function LoginScreen() {
 
     setSubmitting(true);
     try {
-      const { error } = await resetPassword(email);
-      if (error) {
-        setErrorMessage(error);
-      } else {
-        setSuccessMessage('Enviamos um e-mail com instruções para redefinir sua senha.');
-      }
+      await resetPassword(email);
+      setSuccessMessage('Enviamos um e-mail com instruções para redefinir sua senha.');
+    } catch (error) {
+      setErrorMessage(translateAuthError(error as Error));
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  function handleEmailSubmit() {
+    if (isResetMode) {
+      void handleResetPassword();
+    } else {
+      passwordInputRef.current?.focus();
     }
   }
 
@@ -80,7 +91,7 @@ export default function LoginScreen() {
           keyboardShouldPersistTaps="handled"
         >
           {/* Cabeçalho da Marca */}
-          <View className="mb-8 items-center">
+          <Animated.View entering={FadeInDown.duration(500)} className="mb-8 items-center">
             <View className="mb-4 h-16 w-16 items-center justify-center rounded-2xl bg-primary shadow-md">
               <Wallet size={32} color="#FFFFFF" />
             </View>
@@ -88,12 +99,15 @@ export default function LoginScreen() {
               MobFinance
             </Text>
             <Text className="mt-1 text-center text-sm text-slate-500 dark:text-slate-400">
-              Gestão financeira pessoal Offline-First
+              Gestão financeira pessoal na nuvem
             </Text>
-          </View>
+          </Animated.View>
 
           {/* Card de Autenticação */}
-          <View className="rounded-3xl bg-card-light p-6 shadow-sm dark:bg-card-dark">
+          <Animated.View
+            entering={FadeInDown.duration(500).delay(120)}
+            className="rounded-3xl bg-card-light p-6 shadow-sm dark:bg-card-dark"
+          >
             <Text className="mb-1 text-xl font-bold text-slate-900 dark:text-slate-100">
               {isResetMode ? 'Recuperar senha' : 'Entrar na sua conta'}
             </Text>
@@ -127,8 +141,13 @@ export default function LoginScreen() {
                 placeholder="voce@exemplo.com"
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
+                autoCorrect={false}
                 keyboardType="email-address"
                 autoComplete="email"
+                textContentType="emailAddress"
+                returnKeyType={isResetMode ? 'send' : 'next'}
+                blurOnSubmit={isResetMode}
+                onSubmitEditing={handleEmailSubmit}
                 className="ml-3 flex-1 text-base text-slate-900 dark:text-slate-100"
               />
             </View>
@@ -142,12 +161,18 @@ export default function LoginScreen() {
                 <View className="mb-2 flex-row items-center rounded-2xl border border-slate-200 bg-background-light px-4 py-3 dark:border-slate-700 dark:bg-background-dark">
                   <Lock size={18} color={colors.textMuted} />
                   <TextInput
+                    ref={passwordInputRef}
                     value={password}
                     onChangeText={setPassword}
                     placeholder="Sua senha"
                     placeholderTextColor={colors.textMuted}
                     secureTextEntry={!showPassword}
                     autoCapitalize="none"
+                    autoCorrect={false}
+                    autoComplete="password"
+                    textContentType="password"
+                    returnKeyType="go"
+                    onSubmitEditing={() => void handleLogin()}
                     className="ml-3 flex-1 text-base text-slate-900 dark:text-slate-100"
                   />
                   <Pressable onPress={() => setShowPassword((prev) => !prev)} hitSlop={8}>
@@ -204,10 +229,13 @@ export default function LoginScreen() {
                 </Text>
               </Pressable>
             ) : null}
-          </View>
+          </Animated.View>
 
           {/* Link para Cadastro */}
-          <View className="mt-6 flex-row items-center justify-center gap-1">
+          <Animated.View
+            entering={FadeInDown.duration(500).delay(240)}
+            className="mt-6 flex-row items-center justify-center gap-1"
+          >
             <Text className="text-sm text-slate-500 dark:text-slate-400">
               Ainda não tem uma conta?
             </Text>
@@ -218,7 +246,7 @@ export default function LoginScreen() {
                 </Text>
               </Pressable>
             </Link>
-          </View>
+          </Animated.View>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>

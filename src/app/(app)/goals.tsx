@@ -1,12 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import {
   Alert,
-  BackHandler,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
+  RefreshControl,
   ScrollView,
-  StyleSheet,
   Text,
   TextInput,
   View,
@@ -14,7 +15,6 @@ import {
 import Animated, {
   FadeInDown,
   LinearTransition,
-  SlideInDown,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
@@ -39,14 +39,14 @@ import {
   X,
 } from 'lucide-react-native';
 import {
-  adjustGoalAmountWithAccountOffline,
-  adjustGoalAmountOffline,
-  createGoalOffline,
-  deleteGoalOffline,
+  adjustGoalAmount,
+  adjustGoalAmountWithAccount,
+  createGoal,
+  deleteGoal,
   getAccountsByUser,
   getGoalsByUser,
-  updateGoalOffline,
-} from '@/database/sqlite';
+  updateGoal,
+} from '@/services/supabaseRepository';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type { Account, Goal } from '@/types/database';
@@ -94,8 +94,41 @@ const GOAL_COLORS = [
   '#AD1457',
 ];
 
+const GOAL_ICONS = [
+  'DollarSign',
+  'PiggyBank',
+  'Car',
+  'Home',
+  'Wrench',
+  'Plane',
+  'HeartPulse',
+  'CreditCard',
+  'GraduationCap',
+  'Gift',
+  'Briefcase',
+  'Smartphone',
+  'ShoppingBag',
+  'Gamepad2',
+  'TrendingUp',
+  'Wallet',
+];
+
 function formatCurrency(value: number): string {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
+/** Valida formato AAAA-MM-DD e existência real no calendário (ex.: rejeita 2026-02-31). */
+function isValidISODate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1900 || year > 2200) return false;
+  const date = new Date(year, month - 1, day);
+  return (
+    date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day
+  );
 }
 
 function getProgress(goal: Goal): number {
@@ -104,7 +137,7 @@ function getProgress(goal: Goal): number {
 }
 
 function getDeadlineStatus(goal: Goal): { label: string; expired: boolean } | null {
-  if (goal.is_completed) return { label: 'Concluído', expired: false };
+  if (goal.status === 'completed') return { label: 'Concluído', expired: false };
   if (!goal.deadline) return null;
   const today = new Date();
   const todayValue = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
@@ -112,6 +145,8 @@ function getDeadlineStatus(goal: Goal): { label: string; expired: boolean } | nu
   const [year, month, day] = goal.deadline.split('-');
   return { label: `${day}/${month}/${year}`, expired: false };
 }
+
+type LoadMode = 'initial' | 'silent' | 'refresh';
 
 export default function GoalsScreen() {
   const { user } = useAuth();
@@ -136,56 +171,81 @@ export default function GoalsScreen() {
     requestedGoalId ? { kind: 'detail', goalId: requestedGoalId } : null
   );
   const [isLoading, setIsLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const hasLoadedRef = useRef(false);
+  const deepLinkHandledRef = useRef<string | null>(null);
 
-  const loadGoals = useCallback(() => {
-    if (!userId) {
-      setGoals([]);
-      setIsLoading(false);
-      return;
-    }
-    setIsLoading(true);
-    setLoadError(null);
-    try {
-      setGoals(getGoalsByUser(userId));
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : 'Não foi possível carregar os objetivos.');
-      setGoals([]);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [userId]);
+  const loadGoals = useCallback(
+    async (mode: LoadMode = 'initial') => {
+      if (!userId) {
+        setGoals([]);
+        setIsLoading(false);
+        setRefreshing(false);
+        return;
+      }
+      if (mode === 'initial') setIsLoading(true);
+      if (mode === 'refresh') setRefreshing(true);
+      setLoadError(null);
+      try {
+        setGoals(await getGoalsByUser(userId));
+        hasLoadedRef.current = true;
+      } catch (error) {
+        setLoadError(
+          error instanceof Error ? error.message : 'Não foi possível carregar os objetivos.'
+        );
+        setGoals([]);
+      } finally {
+        setIsLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [userId]
+  );
 
   useFocusEffect(
     useCallback(() => {
-      loadGoals();
+      void loadGoals(hasLoadedRef.current ? 'silent' : 'initial');
     }, [loadGoals])
   );
 
-  React.useEffect(() => {
-    if (!sheet) return undefined;
-    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      setSheet(null);
-      return true;
-    });
-    return () => subscription.remove();
-  }, [sheet]);
+  useOnDataChangedWhenFocused(() => {
+    void loadGoals('silent');
+  });
+
+  // Deep link: se o objetivo já estiver concluído, abre direto na aba "Concluídos".
+  useEffect(() => {
+    if (!requestedGoalId || goals.length === 0) return;
+    if (deepLinkHandledRef.current === requestedGoalId) return;
+    const target = goals.find((goal) => goal.id === requestedGoalId);
+    if (!target) return;
+    deepLinkHandledRef.current = requestedGoalId;
+    if (target.status === 'completed') setFilter('completed');
+  }, [goals, requestedGoalId]);
+
+  // Se o objetivo do detalhe não existe mais (ou o link é inválido), fecha o painel.
+  useEffect(() => {
+    if (isLoading || loadError || sheet?.kind !== 'detail') return;
+    if (!goals.some((goal) => goal.id === sheet.goalId)) setSheet(null);
+  }, [goals, isLoading, loadError, sheet]);
 
   const visibleGoals = goals.filter((goal) =>
-    filter === 'completed' ? goal.is_completed : !goal.is_completed
+    filter === 'completed' ? goal.status === 'completed' : goal.status !== 'completed'
   );
   const selectedGoal =
     sheet?.kind === 'detail' ? goals.find((goal) => goal.id === sheet.goalId) : undefined;
 
-  const handleSaved = (goal: Goal) => {
-    loadGoals();
-    if (goal.is_completed) setFilter('completed');
+  const closeSheet = useCallback(() => setSheet(null), []);
+
+  const handleSaved = (status?: Goal['status']) => {
+    void loadGoals('silent');
+    if (status === 'completed') setFilter('completed');
     if (sheet?.kind === 'create') setSheet(null);
   };
 
   const handleDeleted = () => {
     setSheet(null);
-    loadGoals();
+    void loadGoals('silent');
   };
 
   return (
@@ -227,7 +287,9 @@ export default function GoalsScreen() {
                 accessibilityState={{ selected }}
                 className={`flex-1 items-center rounded-lg px-2 py-2.5 ${selected ? 'bg-white' : ''}`}
               >
-                <Text className={`text-[11px] font-extrabold tracking-wide ${selected ? 'text-primary' : 'text-white/80'}`}>
+                <Text
+                  className={`text-[11px] font-extrabold tracking-wide ${selected ? 'text-primary' : 'text-white/80'}`}
+                >
                   {label}
                 </Text>
               </Pressable>
@@ -240,6 +302,14 @@ export default function GoalsScreen() {
         className="flex-1"
         contentContainerStyle={{ padding: 18, paddingBottom: 32, flexGrow: 1 }}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void loadGoals('refresh')}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+          />
+        }
       >
         {isLoading ? (
           <View className="flex-1 items-center justify-center">
@@ -248,7 +318,10 @@ export default function GoalsScreen() {
         ) : loadError ? (
           <View className="flex-1 items-center justify-center rounded-3xl bg-card-light p-6 dark:bg-card-dark">
             <Text className="text-center text-sm text-red-600">{loadError}</Text>
-            <Pressable onPress={loadGoals} className="mt-4 rounded-xl bg-primary px-5 py-3">
+            <Pressable
+              onPress={() => void loadGoals('initial')}
+              className="mt-4 rounded-xl bg-primary px-5 py-3"
+            >
               <Text className="text-sm font-bold text-white">Tentar novamente</Text>
             </Pressable>
           </View>
@@ -292,48 +365,50 @@ export default function GoalsScreen() {
         )}
       </ScrollView>
 
-      {sheet && (
-        <View style={[StyleSheet.absoluteFill, { zIndex: 50, elevation: 50 }]}>
+      <Modal
+        visible={sheet !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={closeSheet}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          className="flex-1 justify-end bg-black/60"
+        >
           <Pressable
-            onPress={() => setSheet(null)}
+            onPress={closeSheet}
             accessibilityRole="button"
             accessibilityLabel="Fechar painel"
-            className="absolute inset-0 bg-black/60"
+            className="absolute inset-0"
           />
-          <KeyboardAvoidingView
-            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-            className="flex-1 justify-end"
+          <View
+            style={{ height: '88%', maxHeight: '90%' }}
+            className="overflow-hidden rounded-t-[28px] bg-card-light dark:bg-card-dark"
           >
-            <Animated.View
-              entering={SlideInDown.duration(240)}
-              style={{ height: '88%', maxHeight: '90%', flexShrink: 1 }}
-              className="overflow-hidden rounded-t-[28px] bg-card-light dark:bg-card-dark"
-            >
-              <SafeAreaView className="flex-1" edges={['bottom']}>
-                {sheet.kind === 'create' ? (
-                  <GoalFormContent
-                    mode="create"
-                    userId={userId ?? ''}
-                    colors={colors}
-                    onClose={() => setSheet(null)}
-                    onSaved={handleSaved}
-                  />
-                ) : selectedGoal ? (
-                  <GoalDetailContent
-                    goal={selectedGoal}
-                    userId={userId ?? ''}
-                    colors={colors}
-                    initialMode={requestedInitialAction === 'deposit' ? 'adjust' : 'detail'}
-                    onClose={() => setSheet(null)}
-                    onSaved={handleSaved}
-                    onDeleted={handleDeleted}
-                  />
-                ) : null}
-              </SafeAreaView>
-            </Animated.View>
-          </KeyboardAvoidingView>
-        </View>
-      )}
+            <SafeAreaView className="flex-1" edges={['bottom']}>
+              {sheet?.kind === 'create' ? (
+                <GoalFormContent
+                  mode="create"
+                  userId={userId ?? ''}
+                  colors={colors}
+                  onClose={closeSheet}
+                  onSaved={handleSaved}
+                />
+              ) : selectedGoal ? (
+                <GoalDetailContent
+                  goal={selectedGoal}
+                  userId={userId ?? ''}
+                  colors={colors}
+                  initialMode={requestedInitialAction === 'deposit' ? 'adjust' : 'detail'}
+                  onClose={closeSheet}
+                  onSaved={handleSaved}
+                  onDeleted={handleDeleted}
+                />
+              ) : null}
+            </SafeAreaView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -362,54 +437,56 @@ function GoalCard({
 
   return (
     <Animated.View entering={FadeInDown.duration(180)} layout={LinearTransition.springify()}>
-    <Pressable
-      onPress={onPress}
-      accessibilityRole="button"
-      className="rounded-3xl bg-card-light p-4 active:opacity-80 dark:bg-card-dark"
-    >
-      <View className="flex-row items-center">
-        <View
-          style={{ backgroundColor: `${goal.color}20` }}
-          className="mr-3 h-12 w-12 items-center justify-center rounded-full"
-        >
-          {React.createElement(Icon, { size: 22, color: goal.color })}
-        </View>
-        <View className="flex-1">
-          <Text numberOfLines={1} className="text-base font-extrabold text-slate-900 dark:text-slate-100">
-            {goal.name}
-          </Text>
-          <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {formatCurrency(goal.current_amount)} guardados
-          </Text>
-        </View>
-        <View className="items-end">
-          <Text className="text-sm font-extrabold" style={{ color: goal.color }}>
-            {Math.round(progress)}%
-          </Text>
-          {deadlineStatus && (
-            <Text
-              className={`mt-1 text-[10px] font-bold ${isExpired ? 'text-red-500' : 'text-slate-500 dark:text-slate-400'}`}
-            >
-              {deadlineStatus.label}
+      <Pressable
+        onPress={onPress}
+        accessibilityRole="button"
+        className="rounded-3xl bg-card-light p-4 active:opacity-80 dark:bg-card-dark"
+      >
+        <View className="flex-row items-center">
+          <View
+            style={{ backgroundColor: `${goal.color}20` }}
+            className="mr-3 h-12 w-12 items-center justify-center rounded-full"
+          >
+            {React.createElement(Icon, { size: 22, color: goal.color })}
+          </View>
+          <View className="flex-1">
+            <Text numberOfLines={1} className="text-base font-extrabold text-slate-900 dark:text-slate-100">
+              {goal.name}
             </Text>
+            <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {formatCurrency(goal.current_amount)} guardados
+            </Text>
+          </View>
+          <View className="items-end">
+            <Text className="text-sm font-extrabold" style={{ color: goal.color }}>
+              {Math.round(progress)}%
+            </Text>
+            {deadlineStatus && (
+              <Text
+                className={`mt-1 text-[10px] font-bold ${isExpired ? 'text-red-500' : 'text-slate-500 dark:text-slate-400'}`}
+              >
+                {deadlineStatus.label}
+              </Text>
+            )}
+          </View>
+          <ChevronRight size={17} color={mutedColor} style={{ marginLeft: 6 }} />
+        </View>
+
+        <View className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
+          <Animated.View
+            style={[{ backgroundColor: goal.color }, progressStyle]}
+            className="h-full rounded-full"
+          />
+        </View>
+        <View className="mt-2 flex-row justify-between">
+          <Text className="text-xs text-slate-500 dark:text-slate-400">
+            {formatCurrency(goal.current_amount)} de {formatCurrency(goal.target_amount)}
+          </Text>
+          {goal.status === 'completed' && (
+            <Text className="text-xs font-bold text-emerald-600">Concluído</Text>
           )}
         </View>
-        <ChevronRight size={17} color={mutedColor} style={{ marginLeft: 6 }} />
-      </View>
-
-      <View className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
-        <Animated.View
-          style={[{ backgroundColor: goal.color }, progressStyle]}
-          className="h-full rounded-full"
-        />
-      </View>
-      <View className="mt-2 flex-row justify-between">
-        <Text className="text-xs text-slate-500 dark:text-slate-400">
-          {formatCurrency(goal.current_amount)} de {formatCurrency(goal.target_amount)}
-        </Text>
-        {goal.is_completed && <Text className="text-xs font-bold text-emerald-600">Concluído</Text>}
-      </View>
-    </Pressable>
+      </Pressable>
     </Animated.View>
   );
 }
@@ -427,7 +504,7 @@ function GoalFormContent({
   colors: ReturnType<typeof useAppTheme>['colors'];
   goal?: Goal;
   onClose: () => void;
-  onSaved: (goal: Goal) => void;
+  onSaved: (status?: Goal['status']) => void;
 }) {
   const [name, setName] = useState(goal?.name ?? '');
   const [icon, setIcon] = useState(goal?.icon ?? GOAL_PRESETS[0].icon);
@@ -441,33 +518,63 @@ function GoalFormContent({
   const [deadline, setDeadline] = useState(goal?.deadline ?? '');
   const [isSaving, setIsSaving] = useState(false);
 
-  const submit = () => {
+  // Mantém o ícone atual selecionável mesmo que ele não esteja na grade padrão.
+  const iconOptions = GOAL_ICONS.includes(icon) ? GOAL_ICONS : [icon, ...GOAL_ICONS];
+
+  const submit = async () => {
     if (isSaving) return;
     try {
       if (!userId) throw new Error('Não foi possível identificar o usuário.');
-      setIsSaving(true);
+      if (!name.trim()) throw new Error('Informe o nome do objetivo.');
       const target = parseCurrencyMaskBRL(targetAmount);
-      const savedGoal =
-        mode === 'edit' && goal
-          ? updateGoalOffline(goal.id, userId, {
-              name,
-              targetAmount: target,
-              deadline: deadline.trim() || null,
-              icon,
-              color,
-            })
-          : createGoalOffline({
-              userId,
-              name,
-              targetAmount: target,
-              currentAmount: parseCurrencyMaskBRL(initialAmount),
-              deadline: deadline.trim() || null,
-              icon,
-              color,
-            });
-      onSaved(savedGoal);
+      if (!Number.isFinite(target) || target <= 0) {
+        throw new Error('Informe um valor do objetivo maior que zero.');
+      }
+      const trimmedDeadline = deadline.trim();
+      if (trimmedDeadline && !isValidISODate(trimmedDeadline)) {
+        throw new Error('Informe o prazo no formato AAAA-MM-DD com uma data real (ex.: 2027-06-30).');
+      }
+
+      setIsSaving(true);
+      let status: Goal['status'] | undefined;
+      if (mode === 'edit' && goal) {
+        const nextStatus: Goal['status'] =
+          target > 0 && Number(goal.current_amount) >= target
+            ? 'completed'
+            : goal.status === 'completed'
+              ? 'active'
+              : goal.status;
+        await updateGoal({
+          id: goal.id,
+          userId,
+          accountId: goal.account_id ?? null,
+          name,
+          description: goal.description ?? null,
+          targetAmount: target,
+          deadline: trimmedDeadline || null,
+          icon,
+          color,
+          status: nextStatus,
+        });
+        status = nextStatus;
+      } else {
+        const created = await createGoal({
+          userId,
+          name,
+          targetAmount: target,
+          currentAmount: parseCurrencyMaskBRL(initialAmount),
+          deadline: trimmedDeadline || null,
+          icon,
+          color,
+        });
+        status = created.status;
+      }
+      onSaved(status);
     } catch (error) {
-      Alert.alert('Não foi possível salvar', error instanceof Error ? error.message : 'Tente novamente.');
+      Alert.alert(
+        'Não foi possível salvar',
+        error instanceof Error ? error.message : 'Tente novamente.'
+      );
     } finally {
       setIsSaving(false);
     }
@@ -484,7 +591,11 @@ function GoalFormContent({
             {mode === 'create' ? 'Escolha uma sugestão ou personalize' : 'Atualize os dados da sua meta'}
           </Text>
         </View>
-        <Pressable onPress={onClose} className="h-9 w-9 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-700">
+        <Pressable
+          onPress={onClose}
+          accessibilityLabel="Fechar"
+          className="h-9 w-9 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-700"
+        >
           <X size={19} color={colors.textMuted} />
         </Pressable>
       </View>
@@ -512,11 +623,13 @@ function GoalFormContent({
                     }}
                     className={`flex-row items-center rounded-full border px-3 py-2 ${selected ? 'border-primary bg-primary/10' : 'border-slate-200 dark:border-slate-600'}`}
                   >
-                      {React.createElement(PresetIcon, {
-                        size: 15,
-                        color: selected ? colors.primary : colors.textMuted,
-                      })}
-                    <Text className={`ml-1.5 text-xs font-semibold ${selected ? 'text-primary' : 'text-slate-600 dark:text-slate-300'}`}>
+                    {React.createElement(PresetIcon, {
+                      size: 15,
+                      color: selected ? colors.primary : colors.textMuted,
+                    })}
+                    <Text
+                      className={`ml-1.5 text-xs font-semibold ${selected ? 'text-primary' : 'text-slate-600 dark:text-slate-300'}`}
+                    >
                       {preset.name}
                     </Text>
                   </Pressable>
@@ -545,15 +658,13 @@ function GoalFormContent({
         />
 
         {mode === 'create' && (
-          <>
-            <CalculatorAmountField
-              label="Valor inicial guardado"
-              value={parseCurrencyMaskBRL(initialAmount)}
-              onChangeValue={(value) => setInitialAmount(numberToCurrencyMaskBRL(value))}
-              className="mb-4 rounded-2xl bg-slate-50 px-4 py-3.5 dark:bg-slate-800"
-              valueClassName="text-lg font-bold text-slate-900 dark:text-slate-100"
-            />
-          </>
+          <CalculatorAmountField
+            label="Valor inicial guardado"
+            value={parseCurrencyMaskBRL(initialAmount)}
+            onChangeValue={(value) => setInitialAmount(numberToCurrencyMaskBRL(value))}
+            className="mb-4 rounded-2xl bg-slate-50 px-4 py-3.5 dark:bg-slate-800"
+            valueClassName="text-lg font-bold text-slate-900 dark:text-slate-100"
+          />
         )}
 
         <FormLabel>Prazo opcional</FormLabel>
@@ -564,6 +675,7 @@ function GoalFormContent({
             onChangeText={(value) => setDeadline(value.replace(/[^\d-]/g, '').slice(0, 10))}
             placeholder="AAAA-MM-DD"
             placeholderTextColor={colors.textMuted}
+            keyboardType="numbers-and-punctuation"
             maxLength={10}
             className="flex-1 px-3 py-3.5 text-base text-slate-900 dark:text-slate-100"
           />
@@ -572,6 +684,32 @@ function GoalFormContent({
               <X size={17} color={colors.textMuted} />
             </Pressable>
           )}
+        </View>
+
+        <FormLabel>Ícone do objetivo</FormLabel>
+        <View className="mb-4 flex-row flex-wrap gap-2">
+          {iconOptions.map((iconName) => {
+            const OptionIcon = getCategoryIcon(iconName);
+            const selected = icon === iconName;
+            return (
+              <Pressable
+                key={iconName}
+                onPress={() => setIcon(iconName)}
+                accessibilityRole="button"
+                accessibilityLabel={`Selecionar ícone ${iconName}`}
+                accessibilityState={{ selected }}
+                className={`h-12 w-12 items-center justify-center rounded-xl ${
+                  selected ? '' : 'bg-slate-50 dark:bg-slate-800'
+                }`}
+                style={selected ? { backgroundColor: color } : undefined}
+              >
+                {React.createElement(OptionIcon, {
+                  size: 20,
+                  color: selected ? '#FFFFFF' : colors.textMuted,
+                })}
+              </Pressable>
+            );
+          })}
         </View>
 
         <FormLabel>Cor do objetivo</FormLabel>
@@ -620,7 +758,7 @@ function GoalDetailContent({
   colors: ReturnType<typeof useAppTheme>['colors'];
   initialMode?: 'detail' | 'edit' | 'adjust';
   onClose: () => void;
-  onSaved: (goal: Goal) => void;
+  onSaved: (status?: Goal['status']) => void;
   onDeleted: () => void;
 }) {
   const [mode, setMode] = useState<'detail' | 'edit' | 'adjust'>(initialMode);
@@ -629,21 +767,28 @@ function GoalDetailContent({
   }, [goal.id, initialMode]);
   const [adjustmentType, setAdjustmentType] = useState<'deposit' | 'withdraw'>('deposit');
   const [movementMode, setMovementMode] = useState<'adjust_only' | 'account'>('adjust_only');
-  const accountsResult = useMemo(() => {
-    try {
-      return {
-        accounts: getAccountsByUser(userId).filter((account) => !account.is_archived),
-        error: null,
-      };
-    } catch (error) {
-      return {
-        accounts: [] as Account[],
-        error: error instanceof Error ? error.message : 'Não foi possível carregar as contas.',
-      };
-    }
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accountsError, setAccountsError] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const list = await getAccountsByUser(userId);
+        if (cancelled) return;
+        setAccounts(list.filter((account) => !account.is_archived));
+        setAccountsError(null);
+      } catch (error) {
+        if (cancelled) return;
+        setAccounts([]);
+        setAccountsError(
+          error instanceof Error ? error.message : 'Não foi possível carregar as contas.'
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [userId]);
-  const accounts = accountsResult.accounts;
-  const accountsError = accountsResult.error;
   const [accountId, setAccountId] = useState('');
   const [adjustmentAmount, setAdjustmentAmount] = useState(numberToCurrencyMaskBRL(0));
   const [isSaving, setIsSaving] = useState(false);
@@ -663,9 +808,10 @@ function GoalDetailContent({
     ? accountId
     : accounts[0]?.id ?? '';
 
-  const saveAdjustment = () => {
+  const saveAdjustment = async () => {
+    if (isSaving) return;
     const amount = parseCurrencyMaskBRL(adjustmentAmount);
-    if (amount <= 0) {
+    if (!(amount > 0)) {
       Alert.alert('Valor inválido', 'Informe um valor maior que zero.');
       return;
     }
@@ -680,15 +826,32 @@ function GoalDetailContent({
     try {
       setIsSaving(true);
       const deltaAmount = adjustmentType === 'deposit' ? amount : -amount;
-      const adjusted =
-        movementMode === 'account'
-          ? adjustGoalAmountWithAccountOffline(goal.id, userId, deltaAmount, selectedAccountId)
-          : adjustGoalAmountOffline(goal.id, userId, deltaAmount);
+      if (movementMode === 'account') {
+        await adjustGoalAmountWithAccount({
+          goalId: goal.id,
+          userId,
+          accountId: selectedAccountId,
+          delta: deltaAmount,
+        });
+      } else {
+        await adjustGoalAmount({ goalId: goal.id, userId, delta: deltaAmount });
+      }
+      const nextAmount = Math.max(0, Number(goal.current_amount ?? 0) + deltaAmount);
+      const target = Number(goal.target_amount ?? 0);
+      const nextStatus: Goal['status'] =
+        target > 0 && nextAmount >= target
+          ? 'completed'
+          : goal.status === 'completed'
+            ? 'active'
+            : goal.status;
       setAdjustmentAmount(numberToCurrencyMaskBRL(0));
       setMode('detail');
-      onSaved(adjusted);
+      onSaved(nextStatus);
     } catch (error) {
-      Alert.alert('Não foi possível atualizar', error instanceof Error ? error.message : 'Tente novamente.');
+      Alert.alert(
+        'Não foi possível atualizar',
+        error instanceof Error ? error.message : 'Tente novamente.'
+      );
     } finally {
       setIsSaving(false);
     }
@@ -700,12 +863,15 @@ function GoalDetailContent({
       {
         text: 'Excluir',
         style: 'destructive',
-        onPress: () => {
+        onPress: async () => {
           try {
-            deleteGoalOffline(goal.id, userId);
+            await deleteGoal(goal.id, userId);
             onDeleted();
           } catch (error) {
-            Alert.alert('Não foi possível excluir', error instanceof Error ? error.message : 'Tente novamente.');
+            Alert.alert(
+              'Não foi possível excluir',
+              error instanceof Error ? error.message : 'Tente novamente.'
+            );
           }
         },
       },
@@ -720,9 +886,9 @@ function GoalDetailContent({
         colors={colors}
         goal={goal}
         onClose={() => setMode('detail')}
-        onSaved={(savedGoal) => {
+        onSaved={(savedStatus) => {
           setMode('detail');
-          onSaved(savedGoal);
+          onSaved(savedStatus);
         }}
       />
     );
@@ -732,7 +898,10 @@ function GoalDetailContent({
     <>
       <View className="flex-row items-center justify-between border-b border-slate-100 px-5 py-4 dark:border-slate-700">
         <View className="flex-1 flex-row items-center">
-          <View style={{ backgroundColor: `${goal.color}20` }} className="mr-3 h-10 w-10 items-center justify-center rounded-full">
+          <View
+            style={{ backgroundColor: `${goal.color}20` }}
+            className="mr-3 h-10 w-10 items-center justify-center rounded-full"
+          >
             {React.createElement(Icon, { size: 20, color: goal.color })}
           </View>
           <View className="flex-1">
@@ -744,7 +913,11 @@ function GoalDetailContent({
             )}
           </View>
         </View>
-        <Pressable onPress={onClose} className="h-9 w-9 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-700">
+        <Pressable
+          onPress={onClose}
+          accessibilityLabel="Fechar"
+          className="h-9 w-9 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-700"
+        >
           <X size={19} color={colors.textMuted} />
         </Pressable>
       </View>
@@ -777,7 +950,9 @@ function GoalDetailContent({
                     className={`flex-1 items-center justify-center rounded-lg px-2 py-3 ${selected ? 'bg-white dark:bg-slate-700' : ''}`}
                     style={selected ? ACTIVE_TAB_SHADOW : undefined}
                   >
-                    <Text className={`text-center text-xs font-bold ${selected ? 'text-primary' : 'text-slate-500 dark:text-slate-400'}`}>
+                    <Text
+                      className={`text-center text-xs font-bold ${selected ? 'text-primary' : 'text-slate-500 dark:text-slate-400'}`}
+                    >
                       {label}
                     </Text>
                   </Pressable>
@@ -812,7 +987,7 @@ function GoalDetailContent({
                           }}
                         >
                           <BankBadge
-                            bankPreset={account.bank_preset}
+                            bankPreset={account.bank_code}
                             fallbackColor={account.color}
                             size="sm"
                             shape="circle"
@@ -823,7 +998,9 @@ function GoalDetailContent({
                           <Text className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                             {formatCurrency(account.current_balance)}
                           </Text>
-                          {selected ? <Check size={17} color={colors.primary} style={{ marginLeft: 8 }} /> : null}
+                          {selected ? (
+                            <Check size={17} color={colors.primary} style={{ marginLeft: 8 }} />
+                          ) : null}
                         </Pressable>
                       );
                     })}
@@ -844,7 +1021,9 @@ function GoalDetailContent({
                     className={`flex-1 items-center rounded-lg px-2 py-3 ${selected ? 'bg-white dark:bg-slate-700' : ''}`}
                     style={selected ? ACTIVE_TAB_SHADOW : undefined}
                   >
-                    <Text className={`text-xs font-bold ${selected ? 'text-primary' : 'text-slate-500 dark:text-slate-400'}`}>
+                    <Text
+                      className={`text-xs font-bold ${selected ? 'text-primary' : 'text-slate-500 dark:text-slate-400'}`}
+                    >
                       {label}
                     </Text>
                   </Pressable>
@@ -894,7 +1073,9 @@ function GoalDetailContent({
                 {Math.round(progress)}% concluído
               </Text>
               {deadlineStatus && (
-                <Text className={`mt-2 text-xs font-semibold ${deadlineStatus.expired ? 'text-red-500' : 'text-slate-500 dark:text-slate-400'}`}>
+                <Text
+                  className={`mt-2 text-xs font-semibold ${deadlineStatus.expired ? 'text-red-500' : 'text-slate-500 dark:text-slate-400'}`}
+                >
                   {deadlineStatus.label === 'Concluído' || deadlineStatus.label === 'Expirado'
                     ? deadlineStatus.label
                     : `Prazo: ${deadlineStatus.label}`}

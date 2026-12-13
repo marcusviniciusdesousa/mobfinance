@@ -1,19 +1,69 @@
-import React, { useCallback, useMemo, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
+import { Alert, Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { ArrowDown, ArrowLeft, ArrowUp, ChevronLeft, ChevronRight } from 'lucide-react-native';
 import { BankBadge } from '@/components/accounts/BankBadge';
 import {
   getAccountBreakdownByMonth,
+  getAllAccountsByUser,
   getCategoryBreakdownByMonth,
   getMonthlyTotals,
-  type AccountBreakdownByMonthItem,
-  type CategoryBreakdownByMonthItem,
-} from '@/database/sqlite';
+  getProfile,
+  type AccountBreakdownItem,
+  type CategoryBreakdownItem,
+} from '@/services/supabaseRepository';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import { getCategoryIcon } from '@/constants/categoryIcons';
+
+type AppColors = ReturnType<typeof useAppTheme>['colors'];
+
+interface CategoryBreakdownByMonthItem {
+  categoryId: string | null;
+  categoryName: string;
+  categoryColor: string;
+  categoryIcon: string;
+  totalAmount: number;
+  percentage: number;
+}
+
+interface AccountBreakdownByMonthItem {
+  accountId: string;
+  accountName: string;
+  accountColor: string;
+  bankPreset: string | null;
+  incomeTotal: number;
+  expenseTotal: number;
+  netBalance: number;
+}
+
+function toCategoryViewItem(item: CategoryBreakdownItem): CategoryBreakdownByMonthItem {
+  return {
+    categoryId: item.category_id,
+    categoryName: item.category_name,
+    categoryColor: item.category_color,
+    categoryIcon: item.category_icon,
+    totalAmount: item.total,
+    percentage: item.percentage,
+  };
+}
+
+function toAccountViewItem(
+  item: AccountBreakdownItem,
+  bankCodeByAccount: Map<string, string | null>
+): AccountBreakdownByMonthItem {
+  return {
+    accountId: item.account_id,
+    accountName: item.account_name,
+    accountColor: item.account_color,
+    bankPreset: bankCodeByAccount.get(item.account_id) ?? null,
+    incomeTotal: item.income,
+    expenseTotal: item.expense,
+    netBalance: item.net,
+  };
+}
 
 type BalanceMode = 'category' | 'account';
 
@@ -50,15 +100,18 @@ function formatCurrency(value: number): string {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
+/** Saldo zerado fica neutro (textMuted); positivo = income; negativo = expense. */
+function getBalanceColor(value: number, colors: AppColors): string {
+  if (Math.abs(value) < 0.005) return colors.textMuted;
+  return value > 0 ? colors.income : colors.expense;
+}
+
 function mergeCategoryBalances(
   incomeCategories: CategoryBreakdownByMonthItem[],
   expenseCategories: CategoryBreakdownByMonthItem[]
 ): CategoryBalanceRow[] {
   const rows = new Map<string, CategoryBalanceRow>();
-  const addCategory = (
-    category: CategoryBreakdownByMonthItem,
-    type: 'income' | 'expense'
-  ) => {
+  const addCategory = (category: CategoryBreakdownByMonthItem, type: 'income' | 'expense') => {
     const key = category.categoryId ?? '__uncategorized__';
     const row = rows.get(key) ?? {
       categoryId: category.categoryId,
@@ -97,7 +150,9 @@ export default function MonthlyBalanceScreen() {
   const [expenseCategories, setExpenseCategories] = useState<CategoryBreakdownByMonthItem[]>([]);
   const [accounts, setAccounts] = useState<AccountBreakdownByMonthItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
 
   const yearMonth = useMemo(() => getYearMonth(selectedDate), [selectedDate]);
   const monthLabel = `${MONTH_NAMES_PT[selectedDate.getMonth()]} ${selectedDate.getFullYear()}`;
@@ -106,45 +161,94 @@ export default function MonthlyBalanceScreen() {
     [expenseCategories, incomeCategories]
   );
 
-  const loadBalance = useCallback(() => {
-    if (!userId) {
-      setTotals({ income: 0, expense: 0 });
-      setIncomeCategories([]);
-      setExpenseCategories([]);
-      setAccounts([]);
-      setIsLoading(false);
-      return;
-    }
+  const loadBalance = useCallback(
+    async (options?: { silent?: boolean }) => {
+      // Descarta respostas antigas quando o usuário troca de mês rapidamente.
+      const requestId = ++requestIdRef.current;
+      const isStale = () => requestId !== requestIdRef.current;
 
-    setIsLoading(true);
-    setLoadError(null);
-    try {
-      setTotals(getMonthlyTotals(userId, yearMonth));
-      setIncomeCategories(getCategoryBreakdownByMonth(userId, yearMonth, 'income'));
-      setExpenseCategories(getCategoryBreakdownByMonth(userId, yearMonth, 'expense'));
-      setAccounts(getAccountBreakdownByMonth(userId, yearMonth));
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : 'Não foi possível carregar o balanço.');
-      setTotals({ income: 0, expense: 0 });
-      setIncomeCategories([]);
-      setExpenseCategories([]);
-      setAccounts([]);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [userId, yearMonth]);
+      if (!userId) {
+        setTotals({ income: 0, expense: 0 });
+        setIncomeCategories([]);
+        setExpenseCategories([]);
+        setAccounts([]);
+        setIsLoading(false);
+        return;
+      }
+
+      if (!options?.silent) setIsLoading(true);
+      setLoadError(null);
+      try {
+        const [monthlyTotals, [incomeBreakdown, expenseBreakdown], accountBreakdown, allAccounts] =
+          await Promise.all([
+            getMonthlyTotals(userId, yearMonth),
+            // Mesmo modo de cartão do perfil usado por Home e Planejamento.
+            getProfile(userId).then((profile) => {
+              const ccMode = profile?.planning_cc_mode ?? undefined;
+              return Promise.all([
+                getCategoryBreakdownByMonth(userId, yearMonth, 'income', ccMode),
+                getCategoryBreakdownByMonth(userId, yearMonth, 'expense', ccMode),
+              ]);
+            }),
+            getAccountBreakdownByMonth(userId, yearMonth),
+            getAllAccountsByUser(userId),
+          ]);
+
+        if (isStale()) return;
+
+        const bankCodeByAccount = new Map<string, string | null>(
+          allAccounts.map((account) => [account.id, account.bank_code])
+        );
+
+        setTotals({
+          income: monthlyTotals.income + monthlyTotals.pendingIncome,
+          expense: monthlyTotals.expense + monthlyTotals.pendingExpense,
+        });
+        setIncomeCategories(incomeBreakdown.map(toCategoryViewItem));
+        setExpenseCategories(expenseBreakdown.map(toCategoryViewItem));
+        setAccounts(accountBreakdown.map((item) => toAccountViewItem(item, bankCodeByAccount)));
+      } catch (error) {
+        if (isStale()) return;
+        const message =
+          error instanceof Error ? error.message : 'Não foi possível carregar o balanço.';
+        setLoadError(message);
+        setTotals({ income: 0, expense: 0 });
+        setIncomeCategories([]);
+        setExpenseCategories([]);
+        setAccounts([]);
+        Alert.alert('Erro ao carregar balanço', message);
+      } finally {
+        if (!isStale()) setIsLoading(false);
+      }
+    },
+    [userId, yearMonth]
+  );
 
   useFocusEffect(
     useCallback(() => {
-      loadBalance();
+      void loadBalance();
     }, [loadBalance])
   );
+
+  useOnDataChangedWhenFocused(() => {
+    void loadBalance({ silent: true });
+  });
+
+  const handleRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await loadBalance({ silent: true });
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [loadBalance]);
 
   function changeMonth(offset: number) {
     setSelectedDate((current) => new Date(current.getFullYear(), current.getMonth() + offset, 1));
   }
 
   const balance = totals.income - totals.expense;
+  const balanceColor = getBalanceColor(balance, colors);
   const rowsExist = mode === 'category' ? categoryBalances.length > 0 : accounts.length > 0;
 
   return (
@@ -168,13 +272,33 @@ export default function MonthlyBalanceScreen() {
         className="flex-1"
         contentContainerStyle={{ padding: 18, paddingBottom: 32 }}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={handleRefresh}
+            tintColor={colors.textMuted}
+            colors={[colors.textMuted]}
+          />
+        }
       >
         <View className="mb-4 flex-row items-center justify-between rounded-2xl bg-card-light px-3 py-2.5 dark:bg-card-dark">
-          <Pressable onPress={() => changeMonth(-1)} accessibilityLabel="Mês anterior" className="h-9 w-9 items-center justify-center">
+          <Pressable
+            onPress={() => changeMonth(-1)}
+            accessibilityRole="button"
+            accessibilityLabel="Mês anterior"
+            className="h-9 w-9 items-center justify-center"
+          >
             <ChevronLeft size={20} color={colors.textMuted} />
           </Pressable>
-          <Text className="text-sm font-extrabold text-slate-800 dark:text-slate-100">{monthLabel}</Text>
-          <Pressable onPress={() => changeMonth(1)} accessibilityLabel="Próximo mês" className="h-9 w-9 items-center justify-center">
+          <Text className="text-sm font-extrabold text-slate-800 dark:text-slate-100">
+            {monthLabel}
+          </Text>
+          <Pressable
+            onPress={() => changeMonth(1)}
+            accessibilityRole="button"
+            accessibilityLabel="Próximo mês"
+            className="h-9 w-9 items-center justify-center"
+          >
             <ChevronRight size={20} color={colors.textMuted} />
           </Pressable>
         </View>
@@ -191,9 +315,15 @@ export default function MonthlyBalanceScreen() {
                 onPress={() => setMode(id)}
                 accessibilityRole="tab"
                 accessibilityState={{ selected }}
-                className={`flex-1 items-center rounded-full px-2 py-2.5 ${selected ? 'bg-primary' : ''}`}
+                className={`flex-1 items-center rounded-full px-2 py-2.5 ${
+                  selected ? 'bg-primary' : ''
+                }`}
               >
-                <Text className={`text-xs font-bold ${selected ? 'text-white' : 'text-slate-500 dark:text-slate-400'}`}>
+                <Text
+                  className={`text-xs font-bold ${
+                    selected ? 'text-white' : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
                   {label}
                 </Text>
               </Pressable>
@@ -207,7 +337,7 @@ export default function MonthlyBalanceScreen() {
           </Text>
           <Text
             className="mt-1 text-center text-3xl font-extrabold"
-            style={{ color: balance >= 0 ? colors.income : colors.expense }}
+            style={{ color: balanceColor }}
           >
             {formatCurrency(balance)}
           </Text>
@@ -258,7 +388,9 @@ export default function MonthlyBalanceScreen() {
                 return (
                   <View
                     key={item.categoryId ?? 'uncategorized'}
-                    className={`flex-row items-center py-3 ${index > 0 ? 'border-t border-slate-100 dark:border-slate-700' : ''}`}
+                    className={`flex-row items-center py-3 ${
+                      index > 0 ? 'border-t border-slate-100 dark:border-slate-700' : ''
+                    }`}
                   >
                     <View
                       style={{ backgroundColor: `${item.categoryColor}20` }}
@@ -267,16 +399,20 @@ export default function MonthlyBalanceScreen() {
                       {React.createElement(Icon, { size: 18, color: item.categoryColor })}
                     </View>
                     <View className="flex-1">
-                      <Text numberOfLines={1} className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      <Text
+                        numberOfLines={1}
+                        className="text-sm font-bold text-slate-900 dark:text-slate-100"
+                      >
                         {item.categoryName}
                       </Text>
                       <Text className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
-                        Receitas {formatCurrency(item.incomeTotal)} · Despesas {formatCurrency(item.expenseTotal)}
+                        Receitas {formatCurrency(item.incomeTotal)} · Despesas{' '}
+                        {formatCurrency(item.expenseTotal)}
                       </Text>
                     </View>
                     <Text
                       className="ml-2 text-sm font-extrabold"
-                      style={{ color: item.netBalance >= 0 ? colors.income : colors.expense }}
+                      style={{ color: getBalanceColor(item.netBalance, colors) }}
                     >
                       {formatCurrency(item.netBalance)}
                     </Text>
@@ -291,7 +427,7 @@ export default function MonthlyBalanceScreen() {
                   key={account.accountId}
                   account={account}
                   index={index}
-                  mutedColor={colors.textMuted}
+                  colors={colors}
                 />
               ))}
             </View>
@@ -305,15 +441,17 @@ export default function MonthlyBalanceScreen() {
 function AccountBalanceRow({
   account,
   index,
-  mutedColor,
+  colors,
 }: {
   account: AccountBreakdownByMonthItem;
   index: number;
-  mutedColor: string;
+  colors: AppColors;
 }) {
   return (
     <View
-      className={`flex-row items-center py-3 ${index > 0 ? 'border-t border-slate-100 dark:border-slate-700' : ''}`}
+      className={`flex-row items-center py-3 ${
+        index > 0 ? 'border-t border-slate-100 dark:border-slate-700' : ''
+      }`}
     >
       <BankBadge
         bankPreset={account.bankPreset}
@@ -325,13 +463,14 @@ function AccountBalanceRow({
         <Text numberOfLines={1} className="text-sm font-bold text-slate-900 dark:text-slate-100">
           {account.accountName}
         </Text>
-        <Text className="mt-0.5 text-[10px]" style={{ color: mutedColor }}>
-          Receitas {formatCurrency(account.incomeTotal)} · Despesas {formatCurrency(account.expenseTotal)}
+        <Text className="mt-0.5 text-[10px]" style={{ color: colors.textMuted }}>
+          Receitas {formatCurrency(account.incomeTotal)} · Despesas{' '}
+          {formatCurrency(account.expenseTotal)}
         </Text>
       </View>
       <Text
         className="ml-2 text-sm font-extrabold"
-        style={{ color: account.netBalance >= 0 ? '#26A69A' : '#EF4444' }}
+        style={{ color: getBalanceColor(account.netBalance, colors) }}
       >
         {formatCurrency(account.netBalance)}
       </Text>

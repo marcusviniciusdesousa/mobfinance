@@ -1,8 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Alert, Pressable, ScrollView, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
+import { Alert, Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
+import Animated, {
+  FadeIn,
+  FadeInDown,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from 'react-native-reanimated';
 import {
   Activity,
   ArrowDown,
@@ -24,27 +32,27 @@ import {
 import { BankBadge } from '@/components/accounts/BankBadge';
 import { MobillsHeader } from '@/components/home/MobillsHeader';
 import { useTransactionModal } from '@/components/transactions/TransactionModalProvider';
+import { supabase } from '@/services/supabase';
 import {
+  fetchAllPaginated,
   getAccountsByUser,
   getCategoryBreakdownByMonth,
   getCreditCardHomeSummaryByUser,
-  getCreditCardInvoicesAndItems,
-  getCreditCardsByUser,
+  getCreditCardTransactionsByMonth,
   getGoalsByUser,
-  getLocalProfile,
   getMonthlyBudgetsWithProgress,
   getMonthlyTotals,
   getPlanningSpendingGoal,
+  getProfile,
   getTransactionsByMonth,
-  saveHomeCardsConfigOffline,
-  subscribeSyncQueueChange,
-} from '@/database/sqlite';
+  saveHomeCardsConfig,
+  type EnrichedCreditCardTransaction,
+} from '@/services/supabaseRepository';
 import { useAuth } from '@/services/auth/AuthProvider';
 import {
   getHideBalancesPreference,
   setHideBalancesPreference,
 } from '@/services/security/appLockStorage';
-import { syncEngine, type SyncStatusSnapshot } from '@/services/syncEngine';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import { getCategoryIcon } from '@/constants/categoryIcons';
 import {
@@ -53,16 +61,22 @@ import {
   type AccountType,
   type CreditCard as CreditCardRecord,
   type Goal,
-  type HomeCardConfig,
-  type HomeCardId,
+  type HomeCardConfigItem,
+  type HomeCardKey,
   type HomeCardViewMode,
+  type PlanningCreditCardMode,
   type Transaction,
   HOME_CARD_VIEW_MODES,
 } from '@/types/database';
 import {
   buildMonthlyCalendarWeeks,
   calculateSpendingGoalAllowance,
+  type SpendingGoalFrequency,
 } from '@/utils/planningSpendingGoal';
+import {
+  buildBudgetProgress,
+  type MonthlyBudgetsWithProgress,
+} from '@/utils/budgetProgress';
 
 const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
   checking: 'Conta Corrente',
@@ -73,6 +87,27 @@ const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
 };
 
 type InvoiceTab = 'open' | 'closed';
+
+interface HomeCreditCardSummary {
+  card: CreditCardRecord;
+  invoiceAmount: number;
+  closingDate: string | null;
+  invoiceStatus: 'open' | 'closed' | 'paid' | 'overdue' | 'partial' | null;
+}
+
+interface CategoryBreakdownView {
+  categoryId: string | null;
+  categoryName: string;
+  categoryColor: string;
+  categoryIcon: string;
+  totalAmount: number;
+  percentage: number;
+}
+
+interface SpendingGoalView {
+  frequency: SpendingGoalFrequency;
+  target_category_id: string | null;
+}
 
 const MONTH_NAMES_PT = [
   'Janeiro',
@@ -116,12 +151,16 @@ function formatYearMonthKey(date: Date): string {
 }
 
 function formatShortDate(isoDate: string): string {
-  const parsed = new Date(isoDate);
-  if (Number.isNaN(parsed.getTime())) return isoDate.slice(0, 10);
-  return parsed.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+  // Datas YYYY-MM-DD são locais: new Date('YYYY-MM-DD') é UTC e volta 1 dia em UTC-3.
+  const [year, month, day] = isoDate.slice(0, 10).split('-').map(Number);
+  if (!year || !month || !day) return isoDate.slice(0, 10);
+  return new Date(year, month - 1, day).toLocaleDateString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+  });
 }
 
-function getDefaultHomeCardsConfig(): HomeCardConfig[] {
+function getDefaultHomeCardsConfig(): HomeCardConfigItem[] {
   return DEFAULT_HOME_CARDS_CONFIG.map((item) => ({ ...item }));
 }
 
@@ -192,7 +231,7 @@ function HomeCardHeader({
         onPress={onToggleViewMode}
         accessibilityRole="button"
         accessibilityLabel={`Alternar visualização de ${title}`}
-        accessibilityHint={`Modo atual: ${viewMode === 'compact' ? 'compacto' : 'detalhado'}`}
+        accessibilityHint={`Modo atual: ${getHomeCardViewModeLabel(viewMode)}`}
         className="h-10 flex-row items-center justify-center gap-1.5 rounded-full bg-background-light px-2.5 active:scale-95 dark:bg-background-dark"
       >
         <Text className="text-xs font-extrabold text-slate-500 dark:text-slate-400">
@@ -200,6 +239,85 @@ function HomeCardHeader({
         </Text>
         <Columns2 size={19} color={iconColor} />
       </Pressable>
+    </View>
+  );
+}
+
+function AnimatedProgressBar({
+  percentage,
+  color,
+  className = 'h-full rounded-full',
+}: {
+  percentage: number;
+  color: string;
+  className?: string;
+}) {
+  const widthProgress = useSharedValue(0);
+  const animatedStyle = useAnimatedStyle(() => ({
+    width: `${widthProgress.value}%`,
+  }));
+
+  useEffect(() => {
+    widthProgress.value = withTiming(Math.min(Math.max(percentage, 0), 100), {
+      duration: 450,
+    });
+  }, [percentage, widthProgress]);
+
+  return (
+    <Animated.View
+      className={className}
+      style={[{ backgroundColor: color }, animatedStyle]}
+    />
+  );
+}
+
+function HomeSkeletonCards({ colors }: { colors: ReturnType<typeof useAppTheme>['colors'] }) {
+  const pulse = useSharedValue(0.85);
+  const animatedStyle = useAnimatedStyle(() => ({ opacity: pulse.value }));
+
+  useEffect(() => {
+    pulse.value = withRepeat(withTiming(0.4, { duration: 750 }), -1, true);
+  }, [pulse]);
+
+  return (
+    <View className="gap-5 pb-4">
+      {[0, 1, 2].map((index) => (
+        <Animated.View
+          key={index}
+          style={[
+            animatedStyle,
+            { borderWidth: 1, borderColor: colors.border, backgroundColor: colors.card },
+          ]}
+          className="rounded-3xl p-5"
+        >
+          <View className="mb-4 flex-row items-center gap-3">
+            <View
+              className="h-10 w-10 rounded-full"
+              style={{ backgroundColor: colors.border }}
+            />
+            <View className="flex-1 gap-2">
+              <View
+                className="h-4 w-36 rounded-lg"
+                style={{ backgroundColor: colors.border }}
+              />
+              <View
+                className="h-3 w-24 rounded-lg"
+                style={{ backgroundColor: colors.border }}
+              />
+            </View>
+          </View>
+          <View className="gap-2.5">
+            <View
+              className="h-3.5 w-full rounded-lg"
+              style={{ backgroundColor: colors.border }}
+            />
+            <View
+              className="h-3.5 w-4/5 rounded-lg"
+              style={{ backgroundColor: colors.border }}
+            />
+          </View>
+        </Animated.View>
+      ))}
     </View>
   );
 }
@@ -217,27 +335,26 @@ export default function HomeScreen() {
     return new Date(now.getFullYear(), now.getMonth(), 1);
   });
   const [hideBalances, setHideBalances] = useState(false);
-  const [syncSnapshot, setSyncSnapshot] = useState<SyncStatusSnapshot>(() =>
-    syncEngine.getSnapshot()
-  );
+  const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [planningMode, setPlanningMode] = useState<PlanningCreditCardMode>('invoice_date');
+  const loadSeqRef = useRef(0);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
   const [homeCardsConfig, setHomeCardsConfig] =
-    useState<HomeCardConfig[]>(getDefaultHomeCardsConfig);
-  const [creditCardSummaries, setCreditCardSummaries] = useState<
-    ReturnType<typeof getCreditCardHomeSummaryByUser>
-  >([]);
+    useState<HomeCardConfigItem[]>(getDefaultHomeCardsConfig);
+  const [creditCardSummaries, setCreditCardSummaries] = useState<HomeCreditCardSummary[]>([]);
   const [creditLimitSummaries, setCreditLimitSummaries] = useState<
     { card: CreditCardRecord; availableLimit: number }[]
   >([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [cardTransactions, setCardTransactions] = useState<EnrichedCreditCardTransaction[]>([]);
   const [expenseCategoryBreakdown, setExpenseCategoryBreakdown] = useState<
-    ReturnType<typeof getCategoryBreakdownByMonth>
+    CategoryBreakdownView[]
   >([]);
-  const [monthlyBudgetProgress, setMonthlyBudgetProgress] = useState<
-    ReturnType<typeof getMonthlyBudgetsWithProgress> | null
-  >(null);
-  const [spendingGoal, setSpendingGoal] = useState<ReturnType<typeof getPlanningSpendingGoal>>(null);
+  const [monthlyBudgetProgress, setMonthlyBudgetProgress] =
+    useState<MonthlyBudgetsWithProgress | null>(null);
+  const [spendingGoal, setSpendingGoal] = useState<SpendingGoalView | null>(null);
   const [invoiceTab, setInvoiceTab] = useState<InvoiceTab>('open');
   const [monthlyTotals, setMonthlyTotals] = useState<{ income: number; expense: number }>({
     income: 0,
@@ -255,7 +372,8 @@ export default function HomeScreen() {
     (typeof user?.user_metadata?.full_name === 'string' ? user.user_metadata.full_name : null);
   const initials = useMemo(() => getInitials(userName, user?.email), [userName, user?.email]);
 
-  const loadLocalData = useCallback(() => {
+  const loadHomeData = useCallback(async (options?: { silent?: boolean }) => {
+    const seq = ++loadSeqRef.current;
     if (!userId) {
       setAccounts([]);
       setGoals([]);
@@ -263,37 +381,144 @@ export default function HomeScreen() {
       setCreditCardSummaries([]);
       setCreditLimitSummaries([]);
       setTransactions([]);
+      setCardTransactions([]);
       setExpenseCategoryBreakdown([]);
       setMonthlyBudgetProgress(null);
       setSpendingGoal(null);
       setMonthlyTotals({ income: 0, expense: 0 });
+      setIsLoading(false);
       return;
     }
 
-    setAccounts(getAccountsByUser(userId));
-    setGoals(getGoalsByUser(userId).filter((goal) => !goal.is_completed));
-    setCreditCardSummaries(getCreditCardHomeSummaryByUser(userId, yearMonthKey));
-    setCreditLimitSummaries(
-      getCreditCardsByUser(userId).map((card) => ({
-        card,
-        availableLimit: getCreditCardInvoicesAndItems(card.id, userId).availableLimit,
-      }))
-    );
-    setTransactions(getTransactionsByMonth(userId, yearMonthKey, null));
-    setExpenseCategoryBreakdown(
-      getCategoryBreakdownByMonth(userId, yearMonthKey, 'expense')
-    );
-    setMonthlyTotals(getMonthlyTotals(userId, yearMonthKey));
-    const localProfile = getLocalProfile(userId);
-    setHomeCardsConfig(
-      localProfile?.home_cards_config ?? getDefaultHomeCardsConfig()
-    );
-    const planningMode =
-      localProfile?.planning_cc_mode === 'purchase_date' ? 'purchase_date' : 'invoice_date';
-    setMonthlyBudgetProgress(
-      getMonthlyBudgetsWithProgress(userId, yearMonthKey, planningMode)
-    );
-    setSpendingGoal(getPlanningSpendingGoal(userId));
+    if (!options?.silent) setIsLoading(true);
+    try {
+      const profileData = await getProfile(userId);
+      const nextPlanningMode: PlanningCreditCardMode =
+        profileData?.planning_cc_mode === 'purchase_date' ? 'purchase_date' : 'invoice_date';
+      const referenceMonth = `${yearMonthKey}-01`;
+
+      const fetchCardTransactionsForSpendingGoal = async (): Promise<
+        EnrichedCreditCardTransaction[]
+      > => {
+        if (nextPlanningMode === 'purchase_date') {
+          return getCreditCardTransactionsByMonth(userId, yearMonthKey);
+        }
+        const rows = await fetchAllPaginated<{
+          id: string;
+          user_id: string;
+          credit_card_id: string;
+          invoice_id: string;
+          category_id: string | null;
+          amount: number;
+          description: string;
+          notes: string | null;
+          purchase_date: string;
+          is_fixed: boolean;
+          installment_group_id: string | null;
+          installment_number: number;
+          installment_total: number;
+          created_at: string;
+          updated_at: string;
+        }>(
+          (from, to) =>
+            supabase
+              .from('credit_card_transactions')
+              .select(
+                'id, user_id, credit_card_id, invoice_id, category_id, amount, description, notes, purchase_date, is_fixed, installment_group_id, installment_number, installment_total, created_at, updated_at, credit_card_invoices!inner(reference_month)'
+              )
+              .eq('user_id', userId)
+              .eq('credit_card_invoices.reference_month', referenceMonth)
+              .order('id', { ascending: true })
+              .range(from, to),
+          'loadHomeData.invoiceCardTransactions'
+        );
+        return rows.map((row) => ({
+          ...row,
+          invoice_reference_month: referenceMonth,
+        }));
+      };
+
+      const [
+        accountsData,
+        goalsData,
+        cardSummaries,
+        monthTransactions,
+        monthCardTransactions,
+        breakdown,
+        totals,
+        budgetItems,
+        goalConfig,
+      ] = await Promise.all([
+        getAccountsByUser(userId),
+        getGoalsByUser(userId),
+        getCreditCardHomeSummaryByUser(userId, yearMonthKey),
+        getTransactionsByMonth(userId, yearMonthKey),
+        fetchCardTransactionsForSpendingGoal(),
+        getCategoryBreakdownByMonth(userId, yearMonthKey, 'expense', nextPlanningMode),
+        getMonthlyTotals(userId, yearMonthKey),
+        getMonthlyBudgetsWithProgress(userId, yearMonthKey, nextPlanningMode),
+        getPlanningSpendingGoal(userId),
+      ]);
+
+      if (seq !== loadSeqRef.current) return;
+
+      setPlanningMode(nextPlanningMode);
+
+      setAccounts(accountsData);
+      setGoals(goalsData.filter((goal) => goal.status !== 'completed'));
+      setCreditCardSummaries(
+        cardSummaries.map((item) => {
+          const invoice = item.currentInvoice;
+          let invoiceStatus: HomeCreditCardSummary['invoiceStatus'] = null;
+          if (invoice) {
+            invoiceStatus =
+              invoice.status !== 'paid' && Number(invoice.paid_amount ?? 0) > 0
+                ? 'partial'
+                : invoice.status;
+          }
+          return {
+            card: item.card,
+            invoiceAmount: item.currentInvoiceAmount,
+            closingDate: invoice?.closing_date ? formatShortDate(invoice.closing_date) : null,
+            invoiceStatus,
+          };
+        })
+      );
+      setCreditLimitSummaries(
+        cardSummaries.map((item) => ({ card: item.card, availableLimit: item.availableLimit }))
+      );
+      setTransactions(monthTransactions);
+      setCardTransactions(monthCardTransactions);
+      setExpenseCategoryBreakdown(
+        breakdown.map((item) => ({
+          categoryId: item.category_id,
+          categoryName: item.category_name,
+          categoryColor: item.category_color,
+          categoryIcon: item.category_icon,
+          totalAmount: item.total,
+          percentage: item.percentage,
+        }))
+      );
+      setMonthlyTotals({ income: totals.income, expense: totals.expense });
+      setHomeCardsConfig(
+        profileData?.home_cards_config && profileData.home_cards_config.length > 0
+          ? profileData.home_cards_config
+          : getDefaultHomeCardsConfig()
+      );
+      setMonthlyBudgetProgress(buildBudgetProgress(budgetItems, monthTransactions, yearMonthKey));
+      setSpendingGoal({
+        frequency: goalConfig.frequency,
+        target_category_id: goalConfig.targetCategoryId,
+      });
+    } catch (error) {
+      if (seq !== loadSeqRef.current) return;
+      Alert.alert(
+        'Não foi possível carregar a tela inicial',
+        error instanceof Error ? error.message : 'Verifique sua conexão e tente novamente.'
+      );
+    } finally {
+      if (seq === loadSeqRef.current) setIsLoading(false);
+    }
   }, [userId, yearMonthKey]);
 
   useEffect(() => {
@@ -302,22 +527,22 @@ export default function HomeScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      loadLocalData();
-    }, [loadLocalData])
+      void loadHomeData();
+    }, [loadHomeData])
   );
 
-  useEffect(() => {
-    const unsubscribeSync = syncEngine.subscribe((snapshot) => {
-      setSyncSnapshot(snapshot);
-      loadLocalData();
-    });
-    const unsubscribeQueue = subscribeSyncQueueChange(loadLocalData);
+  useOnDataChangedWhenFocused(() => {
+    void loadHomeData({ silent: true });
+  });
 
-    return () => {
-      unsubscribeSync();
-      unsubscribeQueue();
-    };
-  }, [loadLocalData]);
+  const handleRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await loadHomeData({ silent: true });
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [loadHomeData]);
 
   const totalBalance = useMemo(
     () =>
@@ -346,8 +571,7 @@ export default function HomeScreen() {
   const orderedHomeCards = useMemo(
     () =>
       homeCardsConfig
-        .filter((item) => item.visible)
-        .sort((a, b) => a.order - b.order),
+        .filter((item) => item.visible),
     [homeCardsConfig]
   );
   const pendingBills = useMemo(
@@ -355,8 +579,7 @@ export default function HomeScreen() {
       transactions.filter(
         (transaction) =>
           transaction.type === 'expense' &&
-          !transaction.is_paid &&
-          !transaction.is_ignored
+          !transaction.is_paid
       ),
     [transactions]
   );
@@ -384,23 +607,28 @@ export default function HomeScreen() {
     spendingGoal?.frequency ?? 'weekly'
   );
 
-  function getCardViewMode(cardId: HomeCardId): HomeCardViewMode {
-    return homeCardsConfig.find((item) => item.id === cardId)?.viewMode ?? 'detailed';
+  function getCardViewMode(cardId: HomeCardKey): HomeCardViewMode {
+    return homeCardsConfig.find((item) => item.key === cardId)?.viewMode ?? 'detailed';
   }
 
-  function toggleCardViewMode(cardId: HomeCardId) {
+  async function toggleCardViewMode(cardId: HomeCardKey) {
     if (!userId) return;
     const modes = HOME_CARD_VIEW_MODES[cardId];
     const currentMode = getCardViewMode(cardId);
     const currentIndex = modes.indexOf(currentMode);
     const nextMode = modes[(currentIndex + 1) % modes.length] ?? modes[0];
-    const nextConfig: HomeCardConfig[] = homeCardsConfig.map((item) =>
-      item.id === cardId ? { ...item, viewMode: nextMode } : { ...item }
+    const previousConfig = homeCardsConfig;
+    const nextConfig: HomeCardConfigItem[] = homeCardsConfig.map((item) =>
+      item.key === cardId
+        ? { ...item, viewMode: nextMode, mode: nextMode === 'compact' ? 'compact' : 'expanded' }
+        : { ...item }
     );
+    setHomeCardsConfig(nextConfig);
     try {
-      saveHomeCardsConfigOffline(userId, nextConfig);
-      setHomeCardsConfig(nextConfig);
+      const saved = await saveHomeCardsConfig(userId, nextConfig);
+      setHomeCardsConfig(saved);
     } catch (error) {
+      setHomeCardsConfig(previousConfig);
       Alert.alert(
         'Não foi possível salvar',
         error instanceof Error ? error.message : 'Tente novamente.'
@@ -424,10 +652,10 @@ export default function HomeScreen() {
 
   const displayMoney = (value: number) => (hideBalances ? 'R$ •••••' : formatCurrencyBRL(value));
 
-  function renderHomeCard(cardId: HomeCardId): React.ReactNode {
+  function renderHomeCard(cardId: HomeCardKey): React.ReactNode {
     const viewMode = getCardViewMode(cardId);
     const compact = viewMode === 'compact';
-    const onToggleViewMode = () => toggleCardViewMode(cardId);
+    const onToggleViewMode = () => void toggleCardViewMode(cardId);
     switch (cardId) {
       case 'accounts':
         return (
@@ -456,10 +684,6 @@ export default function HomeScreen() {
                   {accounts.length} {accounts.length === 1 ? 'conta ativa' : 'contas ativas'}
                 </Text>
               </View>
-            ) : viewMode === 'carousel' && goals.every((goal) => goal.is_completed) ? (
-              <Text className="text-xs leading-5 text-slate-500 dark:text-slate-400">
-                Todos os objetivos estão concluídos. Crie um novo para continuar acompanhando.
-              </Text>
             ) : viewMode === 'carousel' ? (
               accounts.length === 0 ? (
                 <Text className="py-5 text-center text-sm text-slate-500 dark:text-slate-400">
@@ -528,7 +752,7 @@ export default function HomeScreen() {
                     <View className="flex-1 flex-row items-center gap-3 pr-2">
                       <View className="h-[42px] w-[42px] items-center justify-center">
                         <BankBadge
-                          bankPreset={account.bank_preset}
+                          bankPreset={account.bank_code}
                           fallbackColor={account.color}
                           size="md"
                         />
@@ -559,7 +783,6 @@ export default function HomeScreen() {
                           openTransactionModal({
                             type: 'expense',
                             accountId: account.id,
-                            onSaved: loadLocalData,
                           });
                         }}
                         accessibilityRole="button"
@@ -686,7 +909,7 @@ export default function HomeScreen() {
                           <CreditCard size={18} color="#FFFFFF" />
                         </View>
                         <Text className="mt-1 text-[10px] text-white/75">
-                          {card.brand_preset ?? 'Cartão'}
+                          {card.brand || 'Cartão'}
                         </Text>
                         <Text className="mt-4 text-[10px] font-semibold text-white/75">
                           Fatura atual
@@ -778,7 +1001,6 @@ export default function HomeScreen() {
                                     openTransactionModal({
                                       type: 'card_expense',
                                       cardId: card.id,
-                                      onSaved: loadLocalData,
                                     });
                                   }}
                                   accessibilityRole="button"
@@ -795,10 +1017,7 @@ export default function HomeScreen() {
                           </View>
                         </View>
                         <View className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
-                          <View
-                            className="h-full rounded-full bg-violet-500"
-                            style={{ width: `${usedPercentage}%` }}
-                          />
+                          <AnimatedProgressBar percentage={usedPercentage} color="#8B5CF6" />
                         </View>
                         <Text className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
                           {displayMoney(used)} usado · {displayMoney(available)} disponível
@@ -872,27 +1091,25 @@ export default function HomeScreen() {
                   </Text>
                 </View>
                 <View className="mt-3 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
-                  <View
-                    className="h-full rounded-full"
-                    style={{
-                      width: `${
-                        monthlyTotals.income > 0
-                          ? Math.max(
-                              0,
-                              Math.min(
-                                ((monthlyTotals.income - monthlyTotals.expense) /
-                                  monthlyTotals.income) *
-                                  100,
-                                100
-                              )
+                  <AnimatedProgressBar
+                    percentage={
+                      monthlyTotals.income > 0
+                        ? Math.max(
+                            0,
+                            Math.min(
+                              ((monthlyTotals.income - monthlyTotals.expense) /
+                                monthlyTotals.income) *
+                                100,
+                              100
                             )
-                          : 0
-                      }%`,
-                      backgroundColor:
-                        monthlyTotals.income >= monthlyTotals.expense
-                          ? colors.income
-                          : colors.expense,
-                    }}
+                          )
+                        : 0
+                    }
+                    color={
+                      monthlyTotals.income >= monthlyTotals.expense
+                        ? colors.income
+                        : colors.expense
+                    }
                   />
                 </View>
                 <Text className="mt-2 text-[10px] text-slate-500 dark:text-slate-400">
@@ -973,7 +1190,7 @@ export default function HomeScreen() {
             ) : null}
           </Animated.View>
         );
-      case 'category_expenses':
+      case 'expenses_by_category':
         return (
           <Animated.View
             entering={FadeInDown.delay(80).duration(260)}
@@ -1066,10 +1283,7 @@ export default function HomeScreen() {
                       </View>
                       {viewMode === 'detailed' ? (
                         <View className="ml-12 mt-1.5 h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
-                          <View
-                            className="h-full rounded-full bg-expense"
-                            style={{ width: `${barWidth}%` }}
-                          />
+                          <AnimatedProgressBar percentage={barWidth} color={colors.expense} />
                         </View>
                       ) : null}
                     </View>
@@ -1079,7 +1293,7 @@ export default function HomeScreen() {
             )}
           </Animated.View>
         );
-      case 'monthly_planning':
+      case 'planning':
         return (
           <Animated.View
             entering={FadeInDown.delay(100).duration(260)}
@@ -1155,13 +1369,15 @@ export default function HomeScreen() {
                             {displayMoney(item.totalSpent)} / {displayMoney(item.limitAmount)}
                           </Text>
                           <View className="mt-2 h-2 flex-row overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
-                            <View
-                              className="h-full bg-emerald-700"
-                              style={{ width: `${paidWidth}%` }}
+                            <AnimatedProgressBar
+                              percentage={paidWidth}
+                              color="#047857"
+                              className="h-full"
                             />
-                            <View
-                              className="h-full bg-emerald-300"
-                              style={{ width: `${pendingWidth}%` }}
+                            <AnimatedProgressBar
+                              percentage={pendingWidth}
+                              color="#6EE7B7"
+                              className="h-full"
                             />
                           </View>
                           <View className="mt-3 flex-row items-center justify-between">
@@ -1208,13 +1424,9 @@ export default function HomeScreen() {
                       </Text>
                     </View>
                     <View className="mt-3 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
-                      <View
-                        className="h-full rounded-full"
-                        style={{
-                          width: `${Math.min(Math.max(monthlyBudgetProgress.percentage, 0), 100)}%`,
-                          backgroundColor:
-                            monthlyBudgetProgress.percentage > 100 ? colors.expense : '#16A34A',
-                        }}
+                      <AnimatedProgressBar
+                        percentage={monthlyBudgetProgress.percentage}
+                        color={monthlyBudgetProgress.percentage > 100 ? colors.expense : '#16A34A'}
                       />
                     </View>
                     <View className="mt-4 rounded-xl bg-card-light p-3 dark:bg-card-dark">
@@ -1257,16 +1469,9 @@ export default function HomeScreen() {
                       </Text>
                     </View>
                     <View className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
-                      <View
-                        className="h-full rounded-full"
-                        style={{
-                          width: `${Math.min(
-                            Math.max(monthlyBudgetProgress.percentage, 0),
-                            100
-                          )}%`,
-                          backgroundColor:
-                            monthlyBudgetProgress.percentage > 100 ? colors.expense : '#16A34A',
-                        }}
+                      <AnimatedProgressBar
+                        percentage={monthlyBudgetProgress.percentage}
+                        color={monthlyBudgetProgress.percentage > 100 ? colors.expense : '#16A34A'}
                       />
                     </View>
                     <Text
@@ -1295,43 +1500,39 @@ export default function HomeScreen() {
                         {displayMoney(monthlyBudgetProgress.totalSpent)}
                       </Text>
                       <View className="mt-3 h-2 flex-row overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
-                        <View
+                        <AnimatedProgressBar
+                          percentage={
+                            monthlyBudgetProgress.totalLimit > 0
+                              ? Math.min(
+                                  (monthlyBudgetProgress.totalPaid /
+                                    monthlyBudgetProgress.totalLimit) *
+                                    100,
+                                  100
+                                )
+                              : 0
+                          }
+                          color="#16A34A"
                           className="h-full"
-                          style={{
-                            width: `${
-                              monthlyBudgetProgress.totalLimit > 0
-                                ? Math.min(
-                                    (monthlyBudgetProgress.totalPaid /
-                                      monthlyBudgetProgress.totalLimit) *
-                                      100,
-                                    100
-                                  )
-                                : 0
-                            }%`,
-                            backgroundColor: '#16A34A',
-                          }}
                         />
-                        <View
-                          className="h-full"
-                          style={{
-                            width: `${
-                              monthlyBudgetProgress.totalLimit > 0
-                                ? Math.min(
-                                    (monthlyBudgetProgress.totalPending /
-                                      monthlyBudgetProgress.totalLimit) *
-                                      100,
-                                    Math.max(
-                                      100 -
-                                        (monthlyBudgetProgress.totalPaid /
-                                          monthlyBudgetProgress.totalLimit) *
-                                          100,
-                                      0
-                                    )
+                        <AnimatedProgressBar
+                          percentage={
+                            monthlyBudgetProgress.totalLimit > 0
+                              ? Math.min(
+                                  (monthlyBudgetProgress.totalPending /
+                                    monthlyBudgetProgress.totalLimit) *
+                                    100,
+                                  Math.max(
+                                    100 -
+                                      (monthlyBudgetProgress.totalPaid /
+                                        monthlyBudgetProgress.totalLimit) *
+                                        100,
+                                    0
                                   )
-                                : 0
-                            }%`,
-                            backgroundColor: '#86EFAC',
-                          }}
+                                )
+                              : 0
+                          }
+                          color="#86EFAC"
+                          className="h-full"
                         />
                       </View>
                       <Text className="mt-2 text-xs text-slate-500 dark:text-slate-400">
@@ -1406,7 +1607,7 @@ export default function HomeScreen() {
                   decelerationRate="fast"
                   contentContainerStyle={{ gap: 12, paddingRight: 4 }}
                 >
-                  {goals.filter((goal) => !goal.is_completed).slice(0, 6).map((goal) => {
+                  {goals.filter((goal) => goal.status !== 'completed').slice(0, 6).map((goal) => {
                     const percentage =
                       goal.target_amount > 0
                         ? Math.min((goal.current_amount / goal.target_amount) * 100, 100)
@@ -1450,10 +1651,7 @@ export default function HomeScreen() {
                           </Text>
                         </View>
                         <View className="mt-2 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
-                          <View
-                            className="h-full rounded-full"
-                            style={{ width: `${percentage}%`, backgroundColor: goal.color }}
-                          />
+                          <AnimatedProgressBar percentage={percentage} color={goal.color} />
                         </View>
                         <Text className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
                           Meta {displayMoney(goal.target_amount)}
@@ -1499,10 +1697,7 @@ export default function HomeScreen() {
                           </Text>
                         </View>
                         <View className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
-                          <View
-                            className="h-full rounded-full"
-                            style={{ width: `${percentage}%`, backgroundColor: goal.color }}
-                          />
+                          <AnimatedProgressBar percentage={percentage} color={goal.color} />
                         </View>
                         <Text className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
                           {displayMoney(goal.current_amount)} de {displayMoney(goal.target_amount)}
@@ -1542,16 +1737,32 @@ export default function HomeScreen() {
         const dailyMap: Record<string, number> = {};
         for (const transaction of transactions) {
           if (
-            transaction.type !== 'expense' ||
-            transaction.is_ignored ||
-            transaction.sync_status === 'deleted'
+            transaction.type !== 'expense'
           ) continue;
           if (
             spendingGoal?.target_category_id &&
             transaction.category_id !== spendingGoal.target_category_id
           ) continue;
-          const day = transaction.date.slice(8, 10);
+          const day = transaction.transaction_date.slice(8, 10);
           dailyMap[day] = (dailyMap[day] ?? 0) + Math.abs(transaction.amount);
+        }
+        // Compras no cartão seguem o mesmo critério do planejamento (fatura vs compra).
+        for (const item of cardTransactions) {
+          if (
+            spendingGoal?.target_category_id &&
+            item.category_id !== spendingGoal.target_category_id
+          ) continue;
+          if (planningMode === 'invoice_date') {
+            if (
+              item.invoice_reference_month &&
+              item.invoice_reference_month.slice(0, 7) !== yearMonthKey
+            ) continue;
+          } else if (item.purchase_date.slice(0, 7) !== yearMonthKey) {
+            continue;
+          }
+          const rawDay = Number(item.purchase_date.slice(8, 10)) || 1;
+          const day = String(Math.min(Math.max(rawDay, 1), daysInMonth)).padStart(2, '0');
+          dailyMap[day] = (dailyMap[day] ?? 0) + Number(item.amount ?? 0);
         }
         const weeks = buildMonthlyCalendarWeeks(
           yearMonthKey,
@@ -1689,7 +1900,7 @@ export default function HomeScreen() {
                           {transaction.description}
                         </Text>
                         <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                          {formatShortDate(transaction.date)} •{' '}
+                          {formatShortDate(transaction.transaction_date)} •{' '}
                           {transaction.is_paid ? 'Efetivado' : 'Previsto'}
                         </Text>
                       </View>
@@ -1749,7 +1960,7 @@ export default function HomeScreen() {
                         {transaction.description}
                       </Text>
                       <Text className="text-[13px] text-slate-500 dark:text-slate-400">
-                        {formatShortDate(transaction.date)}
+                        {formatShortDate(transaction.transaction_date)}
                       </Text>
                     </View>
                     <Text className="text-sm font-bold text-expense">
@@ -1803,10 +2014,7 @@ export default function HomeScreen() {
                         </Text>
                       </View>
                       <View className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
-                        <View
-                          className="h-full rounded-full bg-violet-500"
-                          style={{ width: `${usedPercentage}%` }}
-                        />
+                        <AnimatedProgressBar percentage={usedPercentage} color="#8B5CF6" />
                       </View>
                       {!compact ? (
                         <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
@@ -1858,6 +2066,14 @@ export default function HomeScreen() {
         contentContainerStyle={{ paddingBottom: 108 }}
         showsVerticalScrollIndicator={false}
         contentInsetAdjustmentBehavior="never"
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={() => void handleRefresh()}
+            tintColor="#FFFFFF"
+            colors={[colors.primary]}
+          />
+        }
       >
         <View
           className="rounded-b-[28px] bg-primary pb-14 shadow-md"
@@ -1867,10 +2083,6 @@ export default function HomeScreen() {
             monthLabel={monthLabel}
             topPadding={Math.max(insets.top, 24) + 12}
             hideBalances={hideBalances}
-            isOnline={syncSnapshot.isOnline}
-            isSyncing={syncSnapshot.isSyncing}
-            pendingCount={syncSnapshot.pendingCount}
-            hasSyncError={Boolean(syncSnapshot.lastError)}
             showBalanceToggle={false}
             onPressAvatar={() => router.push('/(app)/profile')}
             onPrevMonth={handlePrevMonth}
@@ -1945,9 +2157,13 @@ export default function HomeScreen() {
         </View>
 
         <View className="-mt-9 rounded-t-[28px] bg-background-light px-5 pt-5 dark:bg-background-dark">
-          {orderedHomeCards.map((item) => (
-            <React.Fragment key={item.id}>{renderHomeCard(item.id)}</React.Fragment>
-          ))}
+          {isLoading && accounts.length === 0 && transactions.length === 0 ? (
+            <HomeSkeletonCards colors={colors} />
+          ) : (
+            orderedHomeCards.map((item) => (
+              <React.Fragment key={item.key}>{renderHomeCard(item.key)}</React.Fragment>
+            ))
+          )}
           <Pressable
             onPress={() => router.push('/(app)/home-cards')}
             accessibilityRole="button"

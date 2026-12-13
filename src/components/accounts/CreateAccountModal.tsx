@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
+  Alert,
   BackHandler,
   KeyboardAvoidingView,
   Platform,
@@ -19,7 +21,7 @@ import {
   CalculatorScrollView,
 } from '@/components/common/CustomCalculatorKeyboard';
 import { BRAZILIAN_BANKS, type BankPreset } from '@/constants/banks';
-import { createAccountOffline } from '@/database/sqlite';
+import { createAccount } from '@/services/supabaseRepository';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type { AccountType } from '@/types/database';
 import {
@@ -59,6 +61,7 @@ export function CreateAccountModal({
   const [accountType, setAccountType] = useState<AccountType>('checking');
   const [initialBalance, setInitialBalance] = useState(formatCurrencyMaskBRL(''));
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
     if (visible) {
@@ -86,14 +89,25 @@ export function CreateAccountModal({
     if (!visible) return;
 
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (isSubmitting) return true;
+      if (step === 2) {
+        setErrorMessage(null);
+        setStep(1);
+        return true;
+      }
       onClose();
       return true;
     });
 
     return () => subscription.remove();
-  }, [onClose, visible]);
+  }, [isSubmitting, onClose, step, visible]);
 
   if (!visible) return null;
+
+  function handleSafeClose() {
+    if (isSubmitting) return;
+    onClose();
+  }
 
   function handleSelectBank(bank: BankPreset | null) {
     setSelectedBank(bank);
@@ -104,19 +118,22 @@ export function CreateAccountModal({
     setStep(2);
   }
 
-  function handleSave() {
+  async function handleSave() {
+    if (isSubmitting) return;
     const finalName = customName.trim() || selectedBank?.name || '';
     if (!finalName) {
       setErrorMessage('Informe o nome da conta.');
       return;
     }
 
+    setIsSubmitting(true);
+    setErrorMessage(null);
     try {
-      createAccountOffline({
+      await createAccount({
         userId,
         name: finalName,
         type: accountType,
-        bankPreset: selectedBank?.id ?? null,
+        bankCode: selectedBank?.id ?? null,
         icon: selectedBank?.icon ?? 'building',
         color: selectedBank?.primaryColor ?? MANUAL_ACCOUNT_COLOR,
         initialBalance: parseCurrencyMaskBRL(initialBalance),
@@ -125,7 +142,11 @@ export function CreateAccountModal({
       onCreated();
       onClose();
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Não foi possível criar a conta.');
+      const message = error instanceof Error ? error.message : 'Não foi possível criar a conta.';
+      setErrorMessage(message);
+      Alert.alert('Não foi possível criar a conta', message);
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
@@ -135,7 +156,8 @@ export function CreateAccountModal({
       style={[StyleSheet.absoluteFill, { zIndex: 50, elevation: 50 }]}
     >
       <Pressable
-        onPress={onClose}
+        onPress={handleSafeClose}
+        disabled={isSubmitting}
         accessibilityLabel="Fechar criação de conta"
         style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.6)' }]}
       />
@@ -162,9 +184,11 @@ export function CreateAccountModal({
             {step === 2 ? (
               <Pressable
                 onPress={() => {
+                  if (isSubmitting) return;
                   setErrorMessage(null);
                   setStep(1);
                 }}
+                disabled={isSubmitting}
                 accessibilityLabel="Voltar para instituições"
                 className="mr-3 h-10 w-10 items-center justify-center rounded-full bg-background-light dark:bg-background-dark"
               >
@@ -182,7 +206,9 @@ export function CreateAccountModal({
               </Text>
             </View>
             <Pressable
-              onPress={onClose}
+              onPress={handleSafeClose}
+              disabled={isSubmitting}
+              accessibilityLabel="Fechar criação de conta"
               className="h-9 w-9 items-center justify-center rounded-full bg-background-light dark:bg-background-dark"
             >
               <X size={18} color={colors.textMuted} />
@@ -350,12 +376,17 @@ export function CreateAccountModal({
 
               <View className="border-t border-slate-200 pt-4 dark:border-slate-700">
                 <Pressable
-                  onPress={handleSave}
-                  className="items-center justify-center rounded-2xl bg-primary py-4 active:opacity-85"
+                  onPress={() => void handleSave()}
+                  disabled={isSubmitting}
+                  className="items-center justify-center rounded-2xl bg-primary py-4 active:opacity-85 disabled:opacity-60"
                 >
+                  {isSubmitting ? (
+                    <ActivityIndicator color="#FFFFFF" />
+                  ) : (
                   <Text className="text-base font-extrabold tracking-wide text-white">
                     SALVAR CONTA
                   </Text>
+                  )}
                 </Pressable>
               </View>
             </>

@@ -1,18 +1,76 @@
-import React, { useCallback, useMemo, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
-import { useFocusEffect, useRouter } from 'expo-router';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
+import { Alert, Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
+import { useFocusEffect, useRouter, type Href } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Circle } from 'react-native-svg';
 import { ArrowLeft, ChevronLeft, ChevronRight } from 'lucide-react-native';
 import {
   getCategoryBreakdownByMonth,
   getMonthlyCashflowHistory,
-  type CategoryBreakdownByMonthItem,
-  type MonthlyCashflowHistoryItem,
-} from '@/database/sqlite';
+  getProfile,
+  type CategoryBreakdownItem,
+  type MonthlyCashflowPoint,
+} from '@/services/supabaseRepository';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import { getCategoryIcon } from '@/constants/categoryIcons';
+
+interface CategoryBreakdownByMonthItem {
+  categoryId: string | null;
+  categoryName: string;
+  categoryColor: string;
+  categoryIcon: string;
+  totalAmount: number;
+  percentage: number;
+}
+
+interface MonthlyCashflowHistoryItem {
+  yearMonth: string;
+  label: string;
+  incomeTotal: number;
+  expenseTotal: number;
+  balance: number;
+}
+
+type AppColors = ReturnType<typeof useAppTheme>['colors'];
+
+const MONTH_LABELS_SHORT = [
+  'JAN.',
+  'FEV.',
+  'MAR.',
+  'ABR.',
+  'MAI.',
+  'JUN.',
+  'JUL.',
+  'AGO.',
+  'SET.',
+  'OUT.',
+  'NOV.',
+  'DEZ.',
+];
+
+function toCategoryViewItem(item: CategoryBreakdownItem): CategoryBreakdownByMonthItem {
+  return {
+    categoryId: item.category_id,
+    categoryName: item.category_name,
+    categoryColor: item.category_color,
+    categoryIcon: item.category_icon,
+    totalAmount: item.total,
+    percentage: item.percentage,
+  };
+}
+
+function toHistoryViewItem(point: MonthlyCashflowPoint): MonthlyCashflowHistoryItem {
+  const [year, month] = point.monthKey.split('-');
+  return {
+    yearMonth: point.monthKey,
+    label: `${MONTH_LABELS_SHORT[Number(month) - 1]} ${year}`,
+    incomeTotal: point.income,
+    expenseTotal: point.expense,
+    balance: point.balance,
+  };
+}
 
 type ChartMode = 'categories' | 'comparison';
 type CategoryType = 'expense' | 'income';
@@ -40,6 +98,12 @@ function formatCurrency(value: number): string {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
+/** Saldo zerado fica neutro; positivo = receita; negativo = despesa. */
+function getBalanceColor(value: number, colors: AppColors): string {
+  if (Math.abs(value) < 0.005) return colors.textMuted;
+  return value > 0 ? colors.income : colors.expense;
+}
+
 function createDonutSlices(
   categories: CategoryBreakdownByMonthItem[],
   circumference: number
@@ -62,46 +126,99 @@ export default function ChartsScreen() {
   const router = useRouter();
   const [mode, setMode] = useState<ChartMode>('categories');
   const [categoryType, setCategoryType] = useState<CategoryType>('expense');
-  const [selectedDate, setSelectedDate] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+  const [selectedDate, setSelectedDate] = useState(
+    () => new Date(new Date().getFullYear(), new Date().getMonth(), 1)
+  );
   const [categories, setCategories] = useState<CategoryBreakdownByMonthItem[]>([]);
   const [history, setHistory] = useState<MonthlyCashflowHistoryItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
 
   const yearMonth = useMemo(() => getYearMonth(selectedDate), [selectedDate]);
   const monthLabel = `${MONTH_NAMES_PT[selectedDate.getMonth()]} ${selectedDate.getFullYear()}`;
 
-  const loadCharts = useCallback(() => {
-    if (!userId) {
-      setCategories([]);
-      setHistory([]);
-      setIsLoading(false);
-      return;
-    }
-    setIsLoading(true);
-    setLoadError(null);
-    try {
-      setCategories(getCategoryBreakdownByMonth(userId, yearMonth, categoryType));
-      setHistory(getMonthlyCashflowHistory(userId, yearMonth));
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : 'Não foi possível carregar os gráficos.');
-      setCategories([]);
-      setHistory([]);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [categoryType, userId, yearMonth]);
+  const loadCharts = useCallback(
+    async (options?: { silent?: boolean }) => {
+      // Descarta respostas antigas quando o usuário troca de mês/aba rapidamente.
+      const requestId = ++requestIdRef.current;
+      const isStale = () => requestId !== requestIdRef.current;
+
+      if (!userId) {
+        setCategories([]);
+        setHistory([]);
+        setIsLoading(false);
+        return;
+      }
+      if (!options?.silent) setIsLoading(true);
+      setLoadError(null);
+      try {
+        const [breakdown, cashflow] = await Promise.all([
+          // Usa o mesmo modo de cartão do perfil, como Home e Planejamento.
+          getProfile(userId).then((profile) =>
+            getCategoryBreakdownByMonth(
+              userId,
+              yearMonth,
+              categoryType,
+              profile?.planning_cc_mode ?? undefined
+            )
+          ),
+          getMonthlyCashflowHistory(userId, 6, yearMonth),
+        ]);
+        if (isStale()) return;
+        setCategories(breakdown.map(toCategoryViewItem));
+        setHistory(cashflow.map(toHistoryViewItem));
+      } catch (error) {
+        if (isStale()) return;
+        const message =
+          error instanceof Error ? error.message : 'Não foi possível carregar os gráficos.';
+        setLoadError(message);
+        setCategories([]);
+        setHistory([]);
+        Alert.alert('Erro ao carregar gráficos', message);
+      } finally {
+        if (!isStale()) setIsLoading(false);
+      }
+    },
+    [categoryType, userId, yearMonth]
+  );
 
   useFocusEffect(
     useCallback(() => {
-      loadCharts();
+      void loadCharts();
     }, [loadCharts])
   );
+
+  useOnDataChangedWhenFocused(() => {
+    void loadCharts({ silent: true });
+  });
+
+  const handleRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await loadCharts({ silent: true });
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [loadCharts]);
 
   const categoryTotal = categories.reduce((sum, item) => sum + item.totalAmount, 0);
 
   function changeMonth(offset: number) {
     setSelectedDate((current) => new Date(current.getFullYear(), current.getMonth() + offset, 1));
+  }
+
+  function openCategoryTransactions(item: CategoryBreakdownByMonthItem) {
+    router.push({
+      pathname: '/(app)/(tabs)/transactions',
+      params: {
+        categoryId: item.categoryId ?? 'uncategorized',
+        categoryName: item.categoryName,
+        type: categoryType,
+        month: yearMonth,
+      },
+    } as Href);
   }
 
   return (
@@ -133,7 +250,11 @@ export default function ChartsScreen() {
                 accessibilityState={{ selected }}
                 className={`flex-1 items-center rounded-lg px-2 py-2.5 ${selected ? 'bg-white' : ''}`}
               >
-                <Text className={`text-[11px] font-extrabold tracking-wide ${selected ? 'text-primary' : 'text-white/80'}`}>
+                <Text
+                  className={`text-[11px] font-extrabold tracking-wide ${
+                    selected ? 'text-primary' : 'text-white/80'
+                  }`}
+                >
                   {label}
                 </Text>
               </Pressable>
@@ -146,6 +267,14 @@ export default function ChartsScreen() {
         className="flex-1"
         contentContainerStyle={{ padding: 18, paddingBottom: 32 }}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={handleRefresh}
+            tintColor={colors.textMuted}
+            colors={[colors.textMuted]}
+          />
+        }
       >
         {mode === 'categories' && (
           <>
@@ -161,9 +290,15 @@ export default function ChartsScreen() {
                     onPress={() => setCategoryType(id)}
                     accessibilityRole="tab"
                     accessibilityState={{ selected }}
-                    className={`flex-1 items-center rounded-full px-2 py-2.5 ${selected ? 'bg-primary' : ''}`}
+                    className={`flex-1 items-center rounded-full px-2 py-2.5 ${
+                      selected ? 'bg-primary' : ''
+                    }`}
                   >
-                    <Text className={`text-xs font-bold ${selected ? 'text-white' : 'text-slate-500 dark:text-slate-400'}`}>
+                    <Text
+                      className={`text-xs font-bold ${
+                        selected ? 'text-white' : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
                       {label}
                     </Text>
                   </Pressable>
@@ -186,6 +321,7 @@ export default function ChartsScreen() {
                 total={categoryTotal}
                 colors={colors}
                 type={categoryType}
+                onSelectCategory={openCategoryTransactions}
               />
             )}
           </>
@@ -226,11 +362,21 @@ function MonthNavigator({
 }) {
   return (
     <View className="mb-4 flex-row items-center justify-between rounded-2xl bg-card-light px-3 py-2.5 dark:bg-card-dark">
-      <Pressable onPress={onPrevious} accessibilityLabel="Mês anterior" className="h-9 w-9 items-center justify-center">
+      <Pressable
+        onPress={onPrevious}
+        accessibilityRole="button"
+        accessibilityLabel="Mês anterior"
+        className="h-9 w-9 items-center justify-center"
+      >
         <ChevronLeft size={20} color={mutedColor} />
       </Pressable>
       <Text className="text-sm font-extrabold text-slate-800 dark:text-slate-100">{label}</Text>
-      <Pressable onPress={onNext} accessibilityLabel="Próximo mês" className="h-9 w-9 items-center justify-center">
+      <Pressable
+        onPress={onNext}
+        accessibilityRole="button"
+        accessibilityLabel="Próximo mês"
+        className="h-9 w-9 items-center justify-center"
+      >
         <ChevronRight size={20} color={mutedColor} />
       </Pressable>
     </View>
@@ -242,11 +388,13 @@ function CategoryChart({
   total,
   colors,
   type,
+  onSelectCategory,
 }: {
   categories: CategoryBreakdownByMonthItem[];
   total: number;
-  colors: ReturnType<typeof useAppTheme>['colors'];
+  colors: AppColors;
   type: CategoryType;
+  onSelectCategory: (item: CategoryBreakdownByMonthItem) => void;
 }) {
   const center = 110;
   const radius = 78;
@@ -307,10 +455,21 @@ function CategoryChart({
         <View>
           {categories.map((item, index) => {
             const Icon = getCategoryIcon(item.categoryIcon);
+            const percentageLabel = item.percentage.toLocaleString('pt-BR', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            });
             return (
-              <View
+              <Pressable
                 key={item.categoryId ?? 'uncategorized'}
-                className={`flex-row items-center py-3 ${index > 0 ? 'border-t border-slate-100 dark:border-slate-700' : ''}`}
+                onPress={() => onSelectCategory(item)}
+                accessibilityRole="button"
+                accessibilityLabel={`${item.categoryName}, ${formatCurrency(
+                  item.totalAmount
+                )}, ${percentageLabel}%. Ver lançamentos da categoria`}
+                className={`flex-row items-center py-3 active:opacity-70 ${
+                  index > 0 ? 'border-t border-slate-100 dark:border-slate-700' : ''
+                }`}
               >
                 <View
                   style={{ backgroundColor: `${item.categoryColor}20` }}
@@ -318,7 +477,10 @@ function CategoryChart({
                 >
                   {React.createElement(Icon, { size: 18, color: item.categoryColor })}
                 </View>
-                <Text numberOfLines={1} className="flex-1 text-sm font-bold text-slate-800 dark:text-slate-100">
+                <Text
+                  numberOfLines={1}
+                  className="flex-1 text-sm font-bold text-slate-800 dark:text-slate-100"
+                >
                   {item.categoryName}
                 </Text>
                 <View className="items-end">
@@ -326,14 +488,11 @@ function CategoryChart({
                     {formatCurrency(item.totalAmount)}
                   </Text>
                   <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    {item.percentage.toLocaleString('pt-BR', {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
-                    %
+                    {percentageLabel}%
                   </Text>
                 </View>
-              </View>
+                <ChevronRight size={16} color={colors.textMuted} style={{ marginLeft: 6 }} />
+              </Pressable>
             );
           })}
         </View>
@@ -347,7 +506,7 @@ function CashflowChart({
   colors,
 }: {
   history: MonthlyCashflowHistoryItem[];
-  colors: ReturnType<typeof useAppTheme>['colors'];
+  colors: AppColors;
 }) {
   const maximum = Math.max(
     1,
@@ -368,35 +527,72 @@ function CashflowChart({
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{ paddingTop: 20, paddingBottom: 4, gap: 10 }}
       >
-        {history.map((month) => (
-          <View key={month.yearMonth} className="w-[108px] items-center">
-            <View className="h-36 w-full flex-row items-end justify-center gap-2 rounded-xl bg-slate-50 px-3 pb-2 dark:bg-slate-800">
-              <View
-                style={{
-                  height: month.incomeTotal > 0 ? Math.max(3, (month.incomeTotal / maximum) * 124) : 0,
-                  backgroundColor: colors.income,
-                }}
-                className="w-7 rounded-t-md"
-              />
-              <View
-                style={{
-                  height: month.expenseTotal > 0 ? Math.max(3, (month.expenseTotal / maximum) * 124) : 0,
-                  backgroundColor: colors.expense,
-                }}
-                className="w-7 rounded-t-md"
-              />
+        {history.map((month) => {
+          const balanceColor = getBalanceColor(month.balance, colors);
+          return (
+            <View
+              key={month.yearMonth}
+              className="w-[108px] items-center"
+              accessible
+              accessibilityLabel={`${month.label}. Receitas ${formatCurrency(
+                month.incomeTotal
+              )}. Despesas ${formatCurrency(month.expenseTotal)}. Saldo ${formatCurrency(
+                month.balance
+              )}`}
+            >
+              <View className="h-36 w-full flex-row items-end justify-center gap-2 rounded-xl bg-slate-50 px-3 pb-2 dark:bg-slate-800">
+                <View
+                  style={{
+                    height:
+                      month.incomeTotal > 0
+                        ? Math.max(3, (month.incomeTotal / maximum) * 124)
+                        : 0,
+                    backgroundColor: colors.income,
+                  }}
+                  className="w-7 rounded-t-md"
+                />
+                <View
+                  style={{
+                    height:
+                      month.expenseTotal > 0
+                        ? Math.max(3, (month.expenseTotal / maximum) * 124)
+                        : 0,
+                    backgroundColor: colors.expense,
+                  }}
+                  className="w-7 rounded-t-md"
+                />
+              </View>
+              <Text className="mt-2 text-[10px] font-extrabold text-slate-600 dark:text-slate-300">
+                {month.label}
+              </Text>
+              <Text
+                numberOfLines={1}
+                className="mt-1 w-full text-center text-[9px] text-emerald-700 dark:text-emerald-400"
+              >
+                + {formatCurrency(month.incomeTotal)}
+              </Text>
+              <Text
+                numberOfLines={1}
+                className="w-full text-center text-[9px] text-red-600 dark:text-red-400"
+              >
+                − {formatCurrency(month.expenseTotal)}
+              </Text>
+              <View className="mt-1.5 w-full rounded-md bg-slate-50 px-1 py-1 dark:bg-slate-800">
+                <Text className="text-center text-[8px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Saldo
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  className="text-center text-[10px] font-extrabold"
+                  style={{ color: balanceColor }}
+                >
+                  {formatCurrency(month.balance)}
+                </Text>
+              </View>
             </View>
-            <Text className="mt-2 text-[10px] font-extrabold text-slate-600 dark:text-slate-300">
-              {month.label}
-            </Text>
-            <Text numberOfLines={1} className="mt-1 w-full text-center text-[9px] text-emerald-700 dark:text-emerald-400">
-              + {formatCurrency(month.incomeTotal)}
-            </Text>
-            <Text numberOfLines={1} className="w-full text-center text-[9px] text-red-600 dark:text-red-400">
-              − {formatCurrency(month.expenseTotal)}
-            </Text>
-          </View>
-        ))}
+          );
+        })}
       </ScrollView>
     </View>
   );

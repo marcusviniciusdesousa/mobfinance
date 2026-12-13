@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -9,17 +9,32 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import Animated, { FadeInDown } from 'react-native-reanimated';
 import { Link, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { ArrowLeft, CheckCircle2, Circle, Eye, EyeOff, Lock, Mail, User } from 'lucide-react-native';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Circle,
+  Eye,
+  EyeOff,
+  Lock,
+  LogIn,
+  Mail,
+  User,
+} from 'lucide-react-native';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
-import { evaluatePasswordStrength } from '@/utils/authErrors';
+import { evaluatePasswordStrength, translateAuthError } from '@/utils/authErrors';
 
 export default function RegisterScreen() {
   const { signUp } = useAuth();
   const { colors } = useAppTheme();
   const router = useRouter();
+
+  const emailInputRef = useRef<TextInput>(null);
+  const passwordInputRef = useRef<TextInput>(null);
+  const confirmPasswordInputRef = useRef<TextInput>(null);
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -29,23 +44,26 @@ export default function RegisterScreen() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [awaitingEmailConfirmation, setAwaitingEmailConfirmation] = useState(false);
 
   const strength = useMemo(() => evaluatePasswordStrength(password), [password]);
   const passwordsMatch = password.length > 0 && password === confirmPassword;
   const canSubmit =
     !submitting &&
+    !awaitingEmailConfirmation &&
     fullName.trim().length > 0 &&
     email.trim().length > 0 &&
     strength.isStrong &&
     passwordsMatch;
 
   const strengthBarColor = useMemo(() => {
-    if (strength.score >= 5) return '#26A69A';
+    if (strength.score >= 5) return colors.income;
     if (strength.score >= 4) return '#F59E0B';
-    return '#EF4444';
-  }, [strength.score]);
+    return colors.expense;
+  }, [strength.score, colors.income, colors.expense]);
 
   async function handleRegister() {
+    if (submitting) return;
     setErrorMessage(null);
     setSuccessMessage(null);
 
@@ -66,16 +84,29 @@ export default function RegisterScreen() {
 
     setSubmitting(true);
     try {
-      const { error } = await signUp(fullName, email, password);
-      if (error) {
-        setErrorMessage(error);
-      } else {
+      const { needsEmailConfirmation } = await signUp({ fullName, email, password });
+      if (needsEmailConfirmation) {
+        // Não mantém a senha em memória/estado após o cadastro pendente de confirmação.
+        setPassword('');
+        setConfirmPassword('');
+        setShowPassword(false);
+        setAwaitingEmailConfirmation(true);
         setSuccessMessage(
-          'Conta criada com sucesso! Caso a confirmação por e-mail esteja ativa, verifique sua caixa de entrada.'
+          'Conta criada! Enviamos um e-mail de confirmação. Confirme-o para entrar.'
         );
+      } else {
+        setSuccessMessage('Conta criada com sucesso!');
       }
+    } catch (error) {
+      setErrorMessage(translateAuthError(error as Error));
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  function handleConfirmSubmit() {
+    if (canSubmit) {
+      void handleRegister();
     }
   }
 
@@ -97,17 +128,22 @@ export default function RegisterScreen() {
           contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 24 }}
           keyboardShouldPersistTaps="handled"
         >
-          <Pressable
-            onPress={() => router.back()}
-            className="mb-6 flex-row items-center gap-2 self-start py-1"
-          >
-            <ArrowLeft size={20} color="#5E35B1" />
-            <Text className="text-sm font-semibold text-primary dark:text-primary-light">
-              Voltar
-            </Text>
-          </Pressable>
+          <Animated.View entering={FadeInDown.duration(400)} className="self-start">
+            <Pressable
+              onPress={() => router.back()}
+              className="mb-6 flex-row items-center gap-2 self-start py-1"
+            >
+              <ArrowLeft size={20} color={colors.primary} />
+              <Text className="text-sm font-semibold text-primary dark:text-primary-light">
+                Voltar
+              </Text>
+            </Pressable>
+          </Animated.View>
 
-          <View className="rounded-3xl bg-card-light p-6 shadow-sm dark:bg-card-dark">
+          <Animated.View
+            entering={FadeInDown.duration(500).delay(100)}
+            className="rounded-3xl bg-card-light p-6 shadow-sm dark:bg-card-dark"
+          >
             <Text className="mb-1 text-2xl font-bold text-slate-900 dark:text-slate-100">
               Criar conta
             </Text>
@@ -124,6 +160,17 @@ export default function RegisterScreen() {
             {successMessage ? (
               <View className="mb-4 rounded-xl border border-income/30 bg-income/10 px-4 py-3">
                 <Text className="text-sm font-medium text-income">{successMessage}</Text>
+                {awaitingEmailConfirmation ? (
+                  <Pressable
+                    onPress={() => router.replace('/(auth)/login')}
+                    accessibilityRole="button"
+                    accessibilityLabel="Ir para o login"
+                    className="mt-3 flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-3.5 active:opacity-85"
+                  >
+                    <LogIn size={18} color="#FFFFFF" />
+                    <Text className="text-sm font-bold text-white">Ir para o login</Text>
+                  </Pressable>
+                ) : null}
               </View>
             ) : null}
 
@@ -139,6 +186,11 @@ export default function RegisterScreen() {
                 placeholder="Seu nome"
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="words"
+                autoComplete="name"
+                textContentType="name"
+                returnKeyType="next"
+                blurOnSubmit={false}
+                onSubmitEditing={() => emailInputRef.current?.focus()}
                 className="ml-3 flex-1 text-base text-slate-900 dark:text-slate-100"
               />
             </View>
@@ -150,13 +202,19 @@ export default function RegisterScreen() {
             <View className="mb-4 flex-row items-center rounded-2xl border border-slate-200 bg-background-light px-4 py-3 dark:border-slate-700 dark:bg-background-dark">
               <Mail size={18} color={colors.textMuted} />
               <TextInput
+                ref={emailInputRef}
                 value={email}
                 onChangeText={setEmail}
                 placeholder="voce@exemplo.com"
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
+                autoCorrect={false}
                 keyboardType="email-address"
                 autoComplete="email"
+                textContentType="emailAddress"
+                returnKeyType="next"
+                blurOnSubmit={false}
+                onSubmitEditing={() => passwordInputRef.current?.focus()}
                 className="ml-3 flex-1 text-base text-slate-900 dark:text-slate-100"
               />
             </View>
@@ -168,12 +226,19 @@ export default function RegisterScreen() {
             <View className="mb-3 flex-row items-center rounded-2xl border border-slate-200 bg-background-light px-4 py-3 dark:border-slate-700 dark:bg-background-dark">
               <Lock size={18} color={colors.textMuted} />
               <TextInput
+                ref={passwordInputRef}
                 value={password}
                 onChangeText={setPassword}
                 placeholder="Crie uma senha forte"
                 placeholderTextColor={colors.textMuted}
                 secureTextEntry={!showPassword}
                 autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="password-new"
+                textContentType="newPassword"
+                returnKeyType="next"
+                blurOnSubmit={false}
+                onSubmitEditing={() => confirmPasswordInputRef.current?.focus()}
                 className="ml-3 flex-1 text-base text-slate-900 dark:text-slate-100"
               />
               <Pressable onPress={() => setShowPassword((prev) => !prev)} hitSlop={8}>
@@ -213,7 +278,7 @@ export default function RegisterScreen() {
                 {criteriaItems.map((item) => (
                   <View key={item.key} className="flex-row items-center gap-2">
                     {item.met ? (
-                      <CheckCircle2 size={14} color="#26A69A" />
+                      <CheckCircle2 size={14} color={colors.income} />
                     ) : (
                       <Circle size={14} color={colors.textMuted} />
                     )}
@@ -238,12 +303,18 @@ export default function RegisterScreen() {
             <View className="mb-2 flex-row items-center rounded-2xl border border-slate-200 bg-background-light px-4 py-3 dark:border-slate-700 dark:bg-background-dark">
               <Lock size={18} color={colors.textMuted} />
               <TextInput
+                ref={confirmPasswordInputRef}
                 value={confirmPassword}
                 onChangeText={setConfirmPassword}
                 placeholder="Repita a senha"
                 placeholderTextColor={colors.textMuted}
                 secureTextEntry={!showPassword}
                 autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="password-new"
+                textContentType="newPassword"
+                returnKeyType="go"
+                onSubmitEditing={handleConfirmSubmit}
                 className="ml-3 flex-1 text-base text-slate-900 dark:text-slate-100"
               />
             </View>
@@ -275,9 +346,12 @@ export default function RegisterScreen() {
                 </Text>
               )}
             </Pressable>
-          </View>
+          </Animated.View>
 
-          <View className="mt-6 flex-row items-center justify-center gap-1">
+          <Animated.View
+            entering={FadeInDown.duration(500).delay(220)}
+            className="mt-6 flex-row items-center justify-center gap-1"
+          >
             <Text className="text-sm text-slate-500 dark:text-slate-400">Já possui conta?</Text>
             <Link href="/(auth)/login" asChild>
               <Pressable>
@@ -286,7 +360,7 @@ export default function RegisterScreen() {
                 </Text>
               </Pressable>
             </Link>
-          </View>
+          </Animated.View>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>

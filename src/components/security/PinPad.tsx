@@ -81,8 +81,8 @@ export function PinPad({
               key={index}
               className="h-4 w-4 rounded-full border-2"
               style={{
-                backgroundColor: error ? '#EF4444' : filled ? '#5E35B1' : 'transparent',
-                borderColor: error ? '#EF4444' : filled ? '#5E35B1' : colors.border,
+                backgroundColor: error ? colors.expense : filled ? colors.primary : 'transparent',
+                borderColor: error ? colors.expense : filled ? colors.primary : colors.border,
               }}
             />
           );
@@ -105,7 +105,7 @@ export function PinPad({
                     disabled={disabled}
                     className="h-16 flex-1 items-center justify-center rounded-2xl bg-primary/10 active:opacity-75 disabled:opacity-40"
                   >
-                    <Fingerprint size={24} color="#5E35B1" />
+                    <Fingerprint size={24} color={colors.primary} />
                   </Pressable>
                 );
               }

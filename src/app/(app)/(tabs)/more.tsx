@@ -1,7 +1,14 @@
 import React, { useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
+import Constants from 'expo-constants';
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import Animated, {
+  FadeInDown,
+  useAnimatedStyle,
+  useDerivedValue,
+  withSpring,
+} from 'react-native-reanimated';
 import {
   BarChart3,
   CalendarDays,
@@ -25,6 +32,8 @@ export default function MoreScreen() {
   const router = useRouter();
   const { colors } = useAppTheme();
   const [activeTab, setActiveTab] = useState<MoreTab>('manage');
+  const [tabsWidth, setTabsWidth] = useState(0);
+  const appVersion = Constants.expoConfig?.version ?? '1.0.0';
 
   const manageItems = [
     {
@@ -97,6 +106,16 @@ export default function MoreScreen() {
     { id: 'general', label: 'GERAL' },
     { id: 'about', label: 'SOBRE' },
   ];
+  const activeTabIndex = Math.max(0, tabs.findIndex((tab) => tab.id === activeTab));
+  const indicatorWidth = tabsWidth > 8 ? (tabsWidth - 8) / tabs.length : 0;
+  const tabPosition = useDerivedValue(
+    () => withSpring(activeTabIndex, { damping: 18, stiffness: 200 }),
+    [activeTabIndex]
+  );
+  const animatedIndicatorStyle = useAnimatedStyle(() => ({
+    width: indicatorWidth,
+    transform: [{ translateX: tabPosition.value * indicatorWidth }],
+  }));
 
   const items = activeTab === 'manage' ? manageItems : generalItems;
 
@@ -118,7 +137,16 @@ export default function MoreScreen() {
           </Pressable>
         </View>
 
-        <View className="flex-row rounded-xl bg-black/10 p-1">
+        <View
+          onLayout={(event) => setTabsWidth(event.nativeEvent.layout.width)}
+          className="relative flex-row rounded-xl bg-black/10 p-1"
+        >
+          {indicatorWidth > 0 ? (
+            <Animated.View
+              className="absolute bottom-1 left-1 top-1 rounded-lg bg-white"
+              style={animatedIndicatorStyle}
+            />
+          ) : null}
           {tabs.map(({ id, label }) => {
             const isSelected = activeTab === id;
             return (
@@ -127,9 +155,7 @@ export default function MoreScreen() {
                 onPress={() => setActiveTab(id)}
                 accessibilityRole="tab"
                 accessibilityState={{ selected: isSelected }}
-                className={`flex-1 items-center rounded-lg px-2 py-2.5 ${
-                  isSelected ? 'bg-white' : ''
-                }`}
+                className="z-10 flex-1 items-center rounded-lg px-2 py-2.5"
               >
                 <Text
                   className={`text-[11px] font-extrabold tracking-wide ${
@@ -150,42 +176,53 @@ export default function MoreScreen() {
         showsVerticalScrollIndicator={false}
       >
         {activeTab === 'about' ? (
-          <View className="items-center rounded-3xl bg-card-light px-6 py-8 dark:bg-card-dark">
+          <Animated.View
+            key="about-card"
+            entering={FadeInDown.duration(220)}
+            className="items-center rounded-3xl bg-card-light px-6 py-8 dark:bg-card-dark"
+          >
             <View className="mb-4 h-16 w-16 items-center justify-center rounded-2xl bg-primary/10">
               <Info size={30} color={colors.primary} />
             </View>
             <Text className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
               MobFinance
             </Text>
+            <Text className="mt-1 text-xs font-bold text-primary dark:text-primary-light">
+              Versão {appVersion}
+            </Text>
             <Text className="mt-2 text-center text-sm leading-5 text-slate-500 dark:text-slate-400">
               Seu espaço para organizar contas, acompanhar despesas e planejar suas finanças.
             </Text>
-          </View>
+          </Animated.View>
         ) : (
           <View className="overflow-hidden rounded-3xl bg-card-light dark:bg-card-dark">
             {items.map(({ label, description, Icon, onPress }, index) => (
-              <Pressable
-                key={label}
-                onPress={onPress}
-                className={`flex-row items-center px-4 py-4 active:bg-primary/5 ${
-                  index < items.length - 1
-                    ? 'border-b border-slate-100 dark:border-slate-700'
-                    : ''
-                }`}
+              <Animated.View
+                key={`${activeTab}-${label}`}
+                entering={FadeInDown.duration(180).delay(Math.min(index * 40, 240))}
               >
-                <View className="mr-3 h-10 w-10 items-center justify-center rounded-full bg-primary/10">
-                  <Icon size={19} color={colors.primary} />
-                </View>
-                <View className="flex-1">
-                  <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {label}
-                  </Text>
-                  <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    {description}
-                  </Text>
-                </View>
-                <ChevronRight size={17} color={colors.textMuted} />
-              </Pressable>
+                <Pressable
+                  onPress={onPress}
+                  className={`flex-row items-center px-4 py-4 active:bg-primary/5 ${
+                    index < items.length - 1
+                      ? 'border-b border-slate-100 dark:border-slate-700'
+                      : ''
+                  }`}
+                >
+                  <View className="mr-3 h-10 w-10 items-center justify-center rounded-full bg-primary/10">
+                    <Icon size={19} color={colors.primary} />
+                  </View>
+                  <View className="flex-1">
+                    <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {label}
+                    </Text>
+                    <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      {description}
+                    </Text>
+                  </View>
+                  <ChevronRight size={17} color={colors.textMuted} />
+                </Pressable>
+              </Animated.View>
             ))}
           </View>
         )}

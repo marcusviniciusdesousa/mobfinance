@@ -1,5 +1,5 @@
-import React, { useCallback, useMemo, useState } from 'react';
-import { Alert, Pressable, ScrollView, Switch, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, Pressable, ScrollView, Switch, Text, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
@@ -11,6 +11,7 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { runOnJS } from 'react-native-worklets';
+import * as Haptics from 'expo-haptics';
 import {
   Activity,
   ArrowDown,
@@ -27,19 +28,34 @@ import {
   SlidersHorizontal,
 } from 'lucide-react-native';
 import {
-  getLocalProfile,
+  getProfile,
   normalizeHomeCardsConfig,
-  saveHomeCardsConfigOffline,
-} from '@/database/sqlite';
+  saveHomeCardsConfig,
+} from '@/services/supabaseRepository';
+import { notifyDataChanged } from '@/services/dataRefresh';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import {
   DEFAULT_HOME_CARDS_CONFIG,
-  type HomeCardConfig,
-  type HomeCardId,
+  type HomeCardConfigItem as HomeCardConfig,
+  type HomeCardKey as HomeCardId,
+  type HomeCardViewMode,
+  HOME_CARD_VIEW_MODES,
 } from '@/types/database';
 
 const CARD_ROW_HEIGHT = 96;
+
+const VIEW_MODE_LABELS: Record<HomeCardViewMode, string> = {
+  detailed: 'Detalhado',
+  compact: 'Compacto',
+  floating: 'Flutuantes',
+  carousel: 'Carrossel',
+  consolidated: 'Consolidado',
+  summary: 'Resumo',
+  grid: 'Grade',
+  top3: 'Top 3',
+  savings: 'Economia',
+};
 
 const HOME_CARD_OPTIONS = [
   {
@@ -61,13 +77,13 @@ const HOME_CARD_OPTIONS = [
     Icon: Scale,
   },
   {
-    id: 'category_expenses',
+    id: 'expenses_by_category',
     label: 'Despesas por categoria',
     description: 'Categorias com maior gasto',
     Icon: Receipt,
   },
   {
-    id: 'monthly_planning',
+    id: 'planning',
     label: 'Planejamento mensal',
     description: 'Progresso dos orçamentos',
     Icon: CalendarDays,
@@ -110,8 +126,19 @@ const HOME_CARD_OPTIONS = [
   },
 ] satisfies { id: HomeCardId; label: string; description: string; Icon: typeof Wallet }[];
 
+function nextViewMode(item: HomeCardConfig): HomeCardViewMode {
+  const modes = HOME_CARD_VIEW_MODES[item.key];
+  const index = modes.indexOf(item.viewMode ?? 'detailed');
+  return modes[(index + 1) % modes.length] ?? modes[0];
+}
+
 function getDefaultConfig(): HomeCardConfig[] {
   return DEFAULT_HOME_CARDS_CONFIG.map((item) => ({ ...item }));
+}
+
+/** Feedback tátil ao iniciar o arraste (executado na thread JS via runOnJS). */
+function triggerDragHaptic() {
+  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
 }
 
 interface HomeCardRowProps {
@@ -143,7 +170,7 @@ function HomeCardRow({
   onToggleViewMode,
   colors,
 }: HomeCardRowProps) {
-  const option = HOME_CARD_OPTIONS.find((candidate) => candidate.id === item.id);
+  const option = HOME_CARD_OPTIONS.find((candidate) => candidate.id === item.key);
   const viewMode = item.viewMode ?? 'detailed';
   const animatedStyle = useAnimatedStyle(() => {
     const activeIndex = draggedIndex.value;
@@ -190,6 +217,7 @@ function HomeCardRow({
           draggedIndex.value = index;
           // eslint-disable-next-line react-hooks/immutability
           dragTranslationY.value = 0;
+          runOnJS(triggerDragHaptic)();
           runOnJS(onDragStateChange)(true);
         })
         .onUpdate((event) => {
@@ -204,7 +232,7 @@ function HomeCardRow({
               index + Math.round(dragTranslationY.value / CARD_ROW_HEIGHT)
             )
           );
-          runOnJS(onReorder)(item.id, targetIndex);
+          runOnJS(onReorder)(item.key, targetIndex);
         })
         .onFinalize(() => {
           if (draggedIndex.value === index) {
@@ -219,7 +247,7 @@ function HomeCardRow({
       dragTranslationY,
       draggedIndex,
       index,
-      item.id,
+      item.key,
       itemCount,
       onDragStateChange,
       onReorder,
@@ -247,7 +275,7 @@ function HomeCardRow({
         </GestureDetector>
         <View className="ml-1">
           <Pressable
-            onPress={() => onMove(item.id, -1)}
+            onPress={() => onMove(item.key, -1)}
             disabled={index === 0 || dragging}
             accessibilityRole="button"
             accessibilityLabel={`Mover ${option.label} para cima`}
@@ -257,7 +285,7 @@ function HomeCardRow({
             <ArrowUp size={16} color={colors.textMuted} />
           </Pressable>
           <Pressable
-            onPress={() => onMove(item.id, 1)}
+            onPress={() => onMove(item.key, 1)}
             disabled={index === itemCount - 1 || dragging}
             accessibilityRole="button"
             accessibilityLabel={`Mover ${option.label} para baixo`}
@@ -283,19 +311,19 @@ function HomeCardRow({
           {option.description}
         </Text>
         <Pressable
-          onPress={() => onToggleViewMode(item.id)}
+          onPress={() => onToggleViewMode(item.key)}
           accessibilityRole="button"
           accessibilityLabel={`Alternar visualização de ${option.label}`}
           className="mt-1 self-start rounded-full bg-primary/10 px-2 py-0.5 active:opacity-70"
         >
           <Text className="text-[10px] font-bold text-primary">
-            {viewMode === 'compact' ? 'Compacto' : 'Detalhado'}
+            {VIEW_MODE_LABELS[viewMode]}
           </Text>
         </Pressable>
       </View>
       <Switch
         value={item.visible}
-        onValueChange={(visible) => onToggleVisible(item.id, visible)}
+        onValueChange={(visible) => onToggleVisible(item.key, visible)}
         disabled={dragging}
         accessibilityLabel={`Exibir ${option.label}`}
         trackColor={{ false: '#94A3B8', true: colors.primaryLight }}
@@ -313,25 +341,68 @@ export default function HomeCardsScreen() {
   const userId = user?.id;
   const [config, setConfig] = useState<HomeCardConfig[]>(getDefaultConfig);
   const [dragging, setDragging] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const draggedIndex = useSharedValue(-1);
   const dragTranslationY = useSharedValue(0);
 
+  // Fonte da verdade síncrona: sempre contém a configuração mais recente (otimista).
+  const latestConfigRef = useRef<HomeCardConfig[]>(getDefaultConfig());
+  // Última configuração confirmada pelo servidor (usada para reverter em caso de falha).
+  const confirmedConfigRef = useRef<HomeCardConfig[]>(getDefaultConfig());
+  // Fila sequencial de gravações.
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const versionRef = useRef(0);
+  const savedVersionRef = useRef(0);
+  const pendingRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   useFocusEffect(
     useCallback(() => {
+      let active = true;
       if (!userId) {
-        setConfig(getDefaultConfig());
+        const defaults = getDefaultConfig();
+        latestConfigRef.current = defaults;
+        confirmedConfigRef.current = defaults;
+        setConfig(defaults);
         return;
       }
 
-      try {
-        const profile = getLocalProfile(userId);
-        setConfig(normalizeHomeCardsConfig(profile?.home_cards_config));
-      } catch (error) {
-        Alert.alert(
-          'Não foi possível carregar',
-          error instanceof Error ? error.message : 'Tente novamente.'
-        );
-      }
+      const versionAtStart = versionRef.current;
+      setLoading(true);
+      (async () => {
+        try {
+          const profile = await getProfile(userId);
+          // Não sobrescreve alterações locais feitas durante o carregamento ou ainda em fila.
+          if (!active || pendingRef.current > 0 || versionRef.current !== versionAtStart) {
+            return;
+          }
+          const normalized = normalizeHomeCardsConfig(profile?.home_cards_config);
+          latestConfigRef.current = normalized;
+          confirmedConfigRef.current = normalized;
+          setConfig(normalized);
+        } catch (error) {
+          if (active) {
+            Alert.alert(
+              'Não foi possível carregar',
+              error instanceof Error ? error.message : 'Tente novamente.'
+            );
+          }
+        } finally {
+          if (active) setLoading(false);
+        }
+      })();
+
+      return () => {
+        active = false;
+      };
     }, [userId])
   );
 
@@ -342,71 +413,96 @@ export default function HomeCardsScreen() {
         return;
       }
 
-      try {
-        saveHomeCardsConfigOffline(userId, nextConfig);
-        setConfig(normalizeHomeCardsConfig(nextConfig));
-      } catch (error) {
-        Alert.alert(
-          'Não foi possível salvar',
-          error instanceof Error ? error.message : 'Tente novamente.'
-        );
-      }
+      // 1) Atualização otimista imediata + ref síncrona (cliques seguintes já partem daqui).
+      const normalized = normalizeHomeCardsConfig(nextConfig);
+      latestConfigRef.current = normalized;
+      setConfig(normalized);
+
+      const myVersion = ++versionRef.current;
+      pendingRef.current += 1;
+      setSaving(true);
+
+      // 2) Serializa as gravações: uma por vez, sempre persistindo o estado mais recente.
+      saveQueueRef.current = saveQueueRef.current.then(async () => {
+        let snapshotVersion = versionRef.current;
+        try {
+          // Já coberto por uma gravação posterior que levou o estado mais recente.
+          if (savedVersionRef.current >= myVersion) return;
+
+          snapshotVersion = versionRef.current;
+          const snapshot = latestConfigRef.current;
+          const saved = await saveHomeCardsConfig(userId, snapshot);
+          savedVersionRef.current = snapshotVersion;
+          confirmedConfigRef.current = saved;
+          notifyDataChanged();
+        } catch (error) {
+          // Só reverte se não houver alterações mais novas (que serão gravadas na sequência).
+          if (versionRef.current === snapshotVersion) {
+            latestConfigRef.current = confirmedConfigRef.current;
+            if (mountedRef.current) setConfig(confirmedConfigRef.current);
+          }
+          Alert.alert(
+            'Não foi possível salvar',
+            error instanceof Error ? error.message : 'Tente novamente.'
+          );
+        } finally {
+          pendingRef.current = Math.max(0, pendingRef.current - 1);
+          if (pendingRef.current === 0 && mountedRef.current) setSaving(false);
+        }
+      });
     },
     [userId]
   );
 
-  const orderedConfig = useMemo(
-    () => [...config].sort((a, b) => a.order - b.order),
-    [config]
-  );
-
   const reorderCard = useCallback(
     (cardId: HomeCardId, targetIndex: number) => {
-      const currentIndex = orderedConfig.findIndex((item) => item.id === cardId);
+      const current = latestConfigRef.current;
+      const currentIndex = current.findIndex((item) => item.key === cardId);
       if (currentIndex < 0 || targetIndex === currentIndex) return;
-      const nextConfig = [...orderedConfig];
+      const nextConfig = current.map((item) => ({ ...item }));
       const [movedCard] = nextConfig.splice(currentIndex, 1);
       nextConfig.splice(targetIndex, 0, movedCard);
-      saveConfig(nextConfig.map((item, index) => ({ ...item, order: index })));
+      saveConfig(nextConfig);
     },
-    [orderedConfig, saveConfig]
+    [saveConfig]
   );
 
   const moveCard = useCallback(
     (cardId: HomeCardId, direction: -1 | 1) => {
-      const currentIndex = orderedConfig.findIndex((item) => item.id === cardId);
+      const current = latestConfigRef.current;
+      const currentIndex = current.findIndex((item) => item.key === cardId);
       const targetIndex = currentIndex + direction;
-      if (currentIndex < 0 || targetIndex < 0 || targetIndex >= orderedConfig.length) return;
+      if (currentIndex < 0 || targetIndex < 0 || targetIndex >= current.length) return;
       reorderCard(cardId, targetIndex);
     },
-    [orderedConfig, reorderCard]
+    [reorderCard]
   );
 
   const toggleCard = useCallback(
     (cardId: HomeCardId, visible: boolean) => {
       saveConfig(
-        orderedConfig.map((item) =>
-          item.id === cardId ? { ...item, visible } : { ...item }
+        latestConfigRef.current.map((item) =>
+          item.key === cardId ? { ...item, visible } : { ...item }
         )
       );
     },
-    [orderedConfig, saveConfig]
+    [saveConfig]
   );
 
   const toggleViewMode = useCallback(
     (cardId: HomeCardId) => {
       saveConfig(
-        orderedConfig.map((item) =>
-          item.id === cardId
+        latestConfigRef.current.map((item) =>
+          item.key === cardId
             ? {
                 ...item,
-                viewMode: (item.viewMode ?? 'detailed') === 'detailed' ? 'compact' : 'detailed',
+                viewMode: nextViewMode(item),
               }
             : { ...item }
         )
       );
     },
-    [orderedConfig, saveConfig]
+    [saveConfig]
   );
 
   function restoreDefaults() {
@@ -430,6 +526,14 @@ export default function HomeCardsScreen() {
         <Text className="flex-1 text-lg font-extrabold text-white" numberOfLines={1}>
           Cards da tela inicial
         </Text>
+        {saving ? (
+          <ActivityIndicator
+            size="small"
+            color="#FFFFFF"
+            accessibilityLabel="Salvando configuração"
+            style={{ opacity: 0.8 }}
+          />
+        ) : null}
         <Pressable onPress={restoreDefaults} className="ml-2 px-1 py-2 active:opacity-70">
           <Text className="text-xs font-bold text-white">Restaurar padrão</Text>
         </Pressable>
@@ -446,12 +550,18 @@ export default function HomeCardsScreen() {
           a visualização e ocultar itens.
         </Text>
 
+        {loading ? (
+          <View className="items-center py-6">
+            <ActivityIndicator color={colors.primary} />
+          </View>
+        ) : null}
+
         <View className="overflow-hidden rounded-3xl bg-card-light dark:bg-card-dark">
-          {orderedConfig.map((item, index) => (
+          {config.map((item, index) => (
             <View
-              key={item.id}
+              key={item.key}
               className={
-                index < orderedConfig.length - 1
+                index < config.length - 1
                   ? 'border-b border-slate-100 dark:border-slate-700'
                   : ''
               }
@@ -459,7 +569,7 @@ export default function HomeCardsScreen() {
               <HomeCardRow
                 item={item}
                 index={index}
-                itemCount={orderedConfig.length}
+                itemCount={config.length}
                 draggedIndex={draggedIndex}
                 dragTranslationY={dragTranslationY}
                 dragging={dragging}

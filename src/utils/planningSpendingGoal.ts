@@ -1,4 +1,76 @@
-import type { SpendingGoalFrequency } from '@/types/database';
+export type SpendingGoalFrequency = 'weekly' | 'daily';
+
+// -----------------------------------------------------------------------------
+// Meta de gastos do planejamento persistida na tabela `goals` do Supabase.
+// A frequência e a categoria-alvo são serializadas em `goals.description`.
+// -----------------------------------------------------------------------------
+
+export const PLANNING_SPENDING_GOAL_ICON = 'planning-spending-goal';
+export const PLANNING_SPENDING_GOAL_NAME = 'Meta de gastos do planejamento';
+
+export interface PlanningSpendingGoalConfig {
+  enabled: boolean;
+  amount: number;
+  frequency: SpendingGoalFrequency;
+  targetCategoryId: string | null;
+}
+
+export function createPlanningSpendingGoal(
+  enabled: boolean,
+  amount: number,
+  frequency: SpendingGoalFrequency = 'weekly',
+  targetCategoryId: string | null = null
+): PlanningSpendingGoalConfig {
+  const safeAmount = Number.isFinite(Number(amount)) ? Math.max(0, Number(amount)) : 0;
+  return {
+    enabled: Boolean(enabled),
+    amount: safeAmount,
+    frequency: frequency === 'daily' ? 'daily' : 'weekly',
+    targetCategoryId: targetCategoryId || null,
+  };
+}
+
+export function serializePlanningSpendingGoalNotes(
+  config: PlanningSpendingGoalConfig
+): string {
+  return JSON.stringify({
+    v: 1,
+    frequency: config.frequency,
+    targetCategoryId: config.targetCategoryId,
+  });
+}
+
+export function parsePlanningSpendingGoalNotes(
+  notes: string | null | undefined,
+  amount: number,
+  enabled: boolean
+): PlanningSpendingGoalConfig {
+  let frequency: SpendingGoalFrequency = 'weekly';
+  let targetCategoryId: string | null = null;
+
+  if (notes) {
+    try {
+      const parsed = JSON.parse(notes) as {
+        frequency?: unknown;
+        targetCategoryId?: unknown;
+      };
+      if (parsed.frequency === 'daily') frequency = 'daily';
+      if (typeof parsed.targetCategoryId === 'string' && parsed.targetCategoryId) {
+        targetCategoryId = parsed.targetCategoryId;
+      }
+    } catch {
+      // Notas fora do formato esperado: mantém os valores padrão.
+    }
+  }
+
+  return createPlanningSpendingGoal(enabled, amount, frequency, targetCategoryId);
+}
+
+export function isPlanningSpendingGoalRecord(goal: {
+  icon?: string | null;
+}): boolean {
+  return goal.icon === PLANNING_SPENDING_GOAL_ICON;
+}
 
 export interface SpendingGoalAllowance {
   daysInMonth: number;

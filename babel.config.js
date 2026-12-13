@@ -12,8 +12,6 @@ module.exports = function (api) {
         babelPresetExpo,
         {
           jsxImportSource: 'nativewind',
-          worklets: false,
-          reanimated: false,
         },
       ],
       'nativewind/babel',

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, Text, View } from 'react-native';
-import Animated, { FadeIn } from 'react-native-reanimated';
+import { ActivityIndicator, Alert, BackHandler, Pressable, Text, View } from 'react-native';
+import Animated, { FadeIn, FadeOut } from 'react-native-reanimated';
 import { Fingerprint, Grid3X3, Hash, Lock, ShieldCheck } from 'lucide-react-native';
 import { PatternLockGrid } from '@/components/security/PatternLockGrid';
 import { PinPad } from '@/components/security/PinPad';
@@ -43,6 +43,12 @@ export function AppLockScreen() {
     setActiveMode(lockMethod === 'none' ? 'biometric' : lockMethod);
   }, [lockMethod]);
 
+  // Impede que o botão Voltar do Android navegue por baixo da tela de bloqueio.
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => subscription.remove();
+  }, []);
+
   // Carrega bloqueio temporário persistido no dispositivo (anti-força bruta)
   useEffect(() => {
     let mounted = true;
@@ -80,11 +86,11 @@ export function AppLockScreen() {
   }, [cooldownSeconds]);
 
   useEffect(() => {
-    if (lockMethod === 'biometric' && !promptedRef.current) {
+    if (biometricAvailable && !promptedRef.current) {
       promptedRef.current = true;
       void unlockWithBiometrics();
     }
-  }, [lockMethod, unlockWithBiometrics]);
+  }, [biometricAvailable, unlockWithBiometrics]);
 
   const isTemporarilyLocked = cooldownSeconds > 0;
 
@@ -182,6 +188,7 @@ export function AppLockScreen() {
   return (
     <Animated.View
       entering={FadeIn.duration(180)}
+      exiting={FadeOut.duration(150)}
       className="absolute inset-0 z-50 flex-1 items-center justify-center px-6"
       style={{ backgroundColor: colors.background }}
     >
@@ -256,7 +263,7 @@ export function AppLockScreen() {
                 }}
                 className="flex-row items-center gap-1.5 rounded-full bg-primary/10 px-3.5 py-2"
               >
-                <Fingerprint size={14} color="#5E35B1" />
+                <Fingerprint size={14} color={colors.primary} />
                 <Text className="text-xs font-semibold text-primary dark:text-primary-light">
                   Biometria
                 </Text>
@@ -272,7 +279,7 @@ export function AppLockScreen() {
                 }}
                 className="flex-row items-center gap-1.5 rounded-full bg-primary/10 px-3.5 py-2"
               >
-                <Hash size={14} color="#5E35B1" />
+                <Hash size={14} color={colors.primary} />
                 <Text className="text-xs font-semibold text-primary dark:text-primary-light">
                   Usar PIN
                 </Text>
@@ -287,7 +294,7 @@ export function AppLockScreen() {
                 }}
                 className="flex-row items-center gap-1.5 rounded-full bg-primary/10 px-3.5 py-2"
               >
-                <Grid3X3 size={14} color="#5E35B1" />
+                <Grid3X3 size={14} color={colors.primary} />
                 <Text className="text-xs font-semibold text-primary dark:text-primary-light">
                   Usar Padrão
                 </Text>

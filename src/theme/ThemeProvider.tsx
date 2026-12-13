@@ -23,6 +23,8 @@ export interface ThemePalette {
   text: string;
   textMuted: string;
   border: string;
+  primarySoft: string;
+  textSecondary: string;
 }
 
 const LIGHT_PALETTE: ThemePalette = {
@@ -38,12 +40,14 @@ const LIGHT_PALETTE: ThemePalette = {
   text: '#0F172A',
   textMuted: '#64748B',
   border: '#E2E8F0',
+  primarySoft: '#EDE7F6',
+  textSecondary: '#475569',
 };
 
 const DARK_PALETTE: ThemePalette = {
-  primary: '#5E35B1',
+  primary: '#7E57C2',
   primaryLight: '#7E57C2',
-  primaryDark: '#4527A0',
+  primaryDark: '#5E35B1',
   income: '#26A69A',
   incomeBright: '#10B981',
   expense: '#EF4444',
@@ -53,6 +57,8 @@ const DARK_PALETTE: ThemePalette = {
   text: '#F8FAFC',
   textMuted: '#94A3B8',
   border: '#334155',
+  primarySoft: '#2E2352',
+  textSecondary: '#CBD5E1',
 };
 
 interface ThemeContextValue {
@@ -105,9 +111,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [themeMode, setThemeModeState] = useState<ThemeMode>('system');
 
   /**
-   * No Android (React Native 0.88 / Expo SDK 58), `react-native-css-interop` chama
+   * No Android (React Native 0.81+), `react-native-css-interop` chama
    * `Appearance.setColorScheme(null)` quando recebe `'system'`, causando NullPointerException
-   * na bridge nativa. Por isso só aplicamos `'light'`/`'dark'` via NativeWind e usamos
+   * na bridge nativa. Por isso só aplicamos `'light'`/`'dark'` via NativeWind no Android e usamos
    * `'unspecified'` em `Appearance.setColorScheme` ao restaurar o modo automático do sistema.
    */
   const applyPlatformTheme = useCallback(
@@ -118,14 +124,16 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
-        if (Platform.OS === 'web') {
+        if (Platform.OS !== 'android') {
           setColorScheme('system');
           return;
         }
 
         // Na inicialização com 'system', o app já segue o sistema via userInterfaceStyle: 'automatic'
         if (!isInitialLoad) {
-          Appearance.setColorScheme('unspecified');
+          Appearance.setColorScheme(
+            'unspecified' as Parameters<typeof Appearance.setColorScheme>[0]
+          );
         }
       } catch {
         // Evita crash nativo caso o dispositivo/emulador não suporte alteração dinâmica

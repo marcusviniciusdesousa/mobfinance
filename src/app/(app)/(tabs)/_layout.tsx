@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Alert, BackHandler, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Alert, BackHandler, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Tabs, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as Haptics from 'expo-haptics';
 import Animated, {
   FadeIn,
   FadeOut,
@@ -21,7 +22,7 @@ import {
   TrendingUp,
 } from 'lucide-react-native';
 import { useTransactionModal } from '@/components/transactions/TransactionModalProvider';
-import { getCreditCardsByUser } from '@/database/sqlite';
+import { getCreditCardsByUser } from '@/services/supabaseRepository';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 
@@ -33,7 +34,7 @@ export default function AppGroupLayout() {
   const insets = useSafeAreaInsets();
   const { width: screenWidth } = useWindowDimensions();
   const [quickMenuVisible, setQuickMenuVisible] = useState(false);
-  const menuProgress = useSharedValue(0);
+  const [checkingCards, setCheckingCards] = useState(false);
   const closeIconRotation = useSharedValue(0);
 
   const tabBarBottomPadding = Math.max(insets.bottom, 8);
@@ -41,16 +42,12 @@ export default function AppGroupLayout() {
   const closeIconStyle = useAnimatedStyle(() => ({
     transform: [{ rotate: `${closeIconRotation.value}deg` }],
   }));
-  const backdropStyle = useAnimatedStyle(() => ({
-    opacity: menuProgress.value,
-  }));
 
   useEffect(() => {
     // Reanimated shared values are intentionally mutated to drive UI-thread animations.
     // eslint-disable-next-line react-hooks/immutability
-    menuProgress.value = withTiming(quickMenuVisible ? 1 : 0, { duration: 200 });
     closeIconRotation.value = withTiming(quickMenuVisible ? 135 : 0, { duration: 220 });
-  }, [closeIconRotation, menuProgress, quickMenuVisible]);
+  }, [closeIconRotation, quickMenuVisible]);
 
   useEffect(() => {
     if (!quickMenuVisible) return;
@@ -61,27 +58,41 @@ export default function AppGroupLayout() {
     return () => subscription.remove();
   }, [quickMenuVisible]);
 
+  function triggerMenuHaptic() {
+    if (Platform.OS !== 'web') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+    }
+  }
+
+  function openQuickMenu() {
+    triggerMenuHaptic();
+    setQuickMenuVisible(true);
+  }
+
+  function toggleQuickMenu() {
+    setQuickMenuVisible((previous) => {
+      const next = !previous;
+      if (next) triggerMenuHaptic();
+      return next;
+    });
+  }
+
   function openTransactionModal(type: 'expense' | 'income' | 'transfer' | 'card_expense') {
     setQuickMenuVisible(false);
     openSharedTransactionModal({ type });
   }
 
-  function navigateToTransaction(type: 'expense' | 'income' | 'transfer') {
-    setQuickMenuVisible(false);
-    router.push({
-      pathname: '/(app)/(tabs)/transactions',
-      params: { openNewType: type },
-    });
-  }
-
-  function handleCardExpense() {
+  async function handleCardExpense() {
+    if (checkingCards) return;
     setQuickMenuVisible(false);
     if (!user?.id) {
       Alert.alert('Sessão indisponível', 'Entre novamente para criar um lançamento.');
       return;
     }
+    setCheckingCards(true);
     try {
-      if (getCreditCardsByUser(user.id).length === 0) {
+      const cards = await getCreditCardsByUser(user.id);
+      if (cards.length === 0) {
         Alert.alert(
           'Nenhum cartão cadastrado',
           'Cadastre um cartão para lançar uma despesa no crédito.',
@@ -98,6 +109,8 @@ export default function AppGroupLayout() {
         'Não foi possível verificar os cartões',
         error instanceof Error ? error.message : 'Tente novamente.'
       );
+    } finally {
+      setCheckingCards(false);
     }
   }
 
@@ -145,7 +158,7 @@ export default function AppGroupLayout() {
             tabBarButton: () => (
               <View className="flex-1 items-center justify-center">
                 <Pressable
-                  onPress={() => setQuickMenuVisible((previous) => !previous)}
+                  onPress={toggleQuickMenu}
                   accessibilityLabel="Novo lançamento"
                   className="-mt-7 h-16 w-16 items-center justify-center rounded-full bg-primary shadow-lg active:scale-95"
                   style={{
@@ -167,7 +180,7 @@ export default function AppGroupLayout() {
           listeners={{
             tabPress: (event) => {
               event.preventDefault();
-              setQuickMenuVisible(true);
+              openQuickMenu();
             },
           }}
         />
@@ -187,19 +200,27 @@ export default function AppGroupLayout() {
         />
       </Tabs>
 
-      {quickMenuVisible ? (
-        <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, { zIndex: 40, elevation: 40 }]}>
-          {/* Camada transparente para recolher o menu ao tocar em qualquer área fora dos botões */}
-          <Pressable
-            onPress={() => setQuickMenuVisible(false)}
-            accessibilityLabel="Fechar menu rápido"
-            style={StyleSheet.absoluteFill}
-          />
-          <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
+      <View
+        pointerEvents={quickMenuVisible ? 'box-none' : 'none'}
+        style={[StyleSheet.absoluteFill, { zIndex: 40, elevation: 40 }]}
+      >
+        {quickMenuVisible ? (
+          <>
+            <Animated.View
+              entering={FadeIn.duration(180)}
+              exiting={FadeOut.duration(150)}
+              style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.45)' }]}
+            >
+              <Pressable
+                onPress={() => setQuickMenuVisible(false)}
+                accessibilityLabel="Fechar menu rápido"
+                style={StyleSheet.absoluteFill}
+              />
+            </Animated.View>
             <QuickAction
               label="Receita"
               color={colors.income}
-              onPress={() => navigateToTransaction('income')}
+              onPress={() => openTransactionModal('income')}
               left={screenWidth * 0.14 - 42}
               bottom={tabBarHeight + 18}
               delay={0}
@@ -219,7 +240,7 @@ export default function AppGroupLayout() {
             <QuickAction
               label="Despesa"
               color={colors.expense}
-              onPress={() => navigateToTransaction('expense')}
+              onPress={() => openTransactionModal('expense')}
               left={screenWidth * 0.63 - 42}
               bottom={tabBarHeight + 64}
               delay={70}
@@ -229,16 +250,16 @@ export default function AppGroupLayout() {
             <QuickAction
               label="Transferência"
               color={colors.primary}
-              onPress={() => navigateToTransaction('transfer')}
+              onPress={() => openTransactionModal('transfer')}
               left={screenWidth * 0.86 - 42}
               bottom={tabBarHeight + 18}
               delay={105}
             >
               <ArrowLeftRight size={22} color="#FFFFFF" />
             </QuickAction>
-          </View>
-        </View>
-      ) : null}
+          </>
+        ) : null}
+      </View>
 
     </View>
   );

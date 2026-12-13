@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import * as DocumentPicker from 'expo-document-picker';
 import {
+  ActivityIndicator,
   Alert,
   BackHandler,
   KeyboardAvoidingView,
@@ -14,6 +14,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import * as Haptics from 'expo-haptics';
 import Animated, {
   FadeIn,
   interpolateColor,
@@ -24,16 +25,12 @@ import Animated, {
   withSpring,
 } from 'react-native-reanimated';
 import {
-  Bell,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   CreditCard,
-  FileText,
-  Plus,
   Tag as TagIcon,
-  Trash2,
   X,
 } from 'lucide-react-native';
 import { BankBadge } from '@/components/accounts/BankBadge';
@@ -43,26 +40,23 @@ import {
 } from '@/components/common/CustomCalculatorKeyboard';
 import { getCategoryIcon } from '@/constants/categoryIcons';
 import {
-  createTransactionOffline,
-  createCardExpenseOffline,
-  createTagOffline,
-  deleteTransactionOffline,
-  deleteCardExpenseOffline,
+  createCardExpense,
+  createTransaction,
+  deleteCardExpense,
+  deleteTransaction,
   getAccountsByUser,
-  getCreditCardInvoicesAndItems,
-  getCreditCardsByUser,
   getCategoriesByUser,
-  getTagsByUser,
-  getTransactionLocalDetails,
-  updateTransactionOffline,
-  updateCardExpenseOffline,
-  type TransactionLocalDetails,
-} from '@/database/sqlite';
+  getCreditCardHomeSummaryByUser,
+  getCreditCardsByUser,
+  updateCardExpense,
+  updateTransaction,
+} from '@/services/supabaseRepository';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type {
+  Account,
   Category,
+  CreditCard as CreditCardRecord,
   CreditCardTransaction,
-  Tag,
   Transaction,
   TransactionType,
 } from '@/types/database';
@@ -71,7 +65,7 @@ import {
   parseCurrencyMaskBRL,
 } from '@/utils/currencyMask';
 
-export type TransactionModalMode = Exclude<TransactionType, 'adjustment'> | 'card_expense';
+export type TransactionModalMode = TransactionType | 'card_expense';
 
 interface TransactionModalProps {
   visible: boolean;
@@ -93,13 +87,6 @@ const TRANSACTION_TYPES: { value: TransactionModalMode; label: string }[] = [
   { value: 'card_expense', label: 'Despesa cartão' },
 ];
 const TRANSACTION_TYPE_COUNT = TRANSACTION_TYPES.length;
-
-const EMPTY_LOCAL_DETAILS: TransactionLocalDetails = {
-  tagIds: [],
-  reminderAt: null,
-  attachmentUri: null,
-  attachmentName: null,
-};
 
 function getLocalDate(offsetDays = 0): string {
   const date = new Date();
@@ -151,61 +138,97 @@ export function TransactionModal({
   const currentType: TransactionModalMode =
     cardTransaction
       ? 'card_expense'
-      : transaction && transaction.type !== 'adjustment'
+      : transaction
         ? transaction.type
         : initialType;
 
-  const accountsResult = useMemo(() => {
-    if (!visible) return { accounts: [], error: null };
-    try {
-      return { accounts: getAccountsByUser(userId), error: null };
-    } catch {
-      return { accounts: [], error: 'Não foi possível carregar as contas.' };
-    }
-  }, [userId, visible]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accountsError, setAccountsError] = useState<string | null>(null);
+  const [cards, setCards] = useState<CreditCardRecord[]>([]);
+  const [cardsError, setCardsError] = useState<string | null>(null);
+  const [cardLimits, setCardLimits] = useState<Record<string, number>>({});
+  const [isLoadingData, setIsLoadingData] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
 
-  const cardsResult = useMemo(() => {
-    if (!visible) return { cards: [], error: null };
-    try {
-      return { cards: getCreditCardsByUser(userId), error: null };
-    } catch {
-      return { cards: [], error: 'Não foi possível carregar os cartões.' };
+  useEffect(() => {
+    if (!visible) {
+      setIsSaving(false);
     }
-  }, [userId, visible]);
+  }, [visible]);
 
-  const localDetailsResult = useMemo(() => {
-    if (!visible || !transaction) {
-      return { details: EMPTY_LOCAL_DETAILS, error: null };
-    }
-    try {
-      return {
-        details: getTransactionLocalDetails(transaction.id, userId),
-        error: null,
-      };
-    } catch (error) {
-      return {
-        details: EMPTY_LOCAL_DETAILS,
-        error:
-          error instanceof Error
-            ? error.message
-            : 'Não foi possível carregar os detalhes locais do lançamento.',
-      };
-    }
-  }, [transaction, userId, visible]);
+  useEffect(() => {
+    if (!visible) return undefined;
+    let cancelled = false;
+    setIsLoadingData(true);
+    (async () => {
+      const [accountsRes, cardsRes, summariesRes] = await Promise.allSettled([
+        getAccountsByUser(userId),
+        getCreditCardsByUser(userId),
+        getCreditCardHomeSummaryByUser(userId),
+      ]);
+      if (cancelled) return;
+      if (accountsRes.status === 'fulfilled') {
+        setAccounts(accountsRes.value);
+        setAccountsError(null);
+      } else {
+        setAccounts([]);
+        setAccountsError('Não foi possível carregar as contas.');
+      }
+      if (cardsRes.status === 'fulfilled') {
+        setCards(cardsRes.value);
+        setCardsError(null);
+      } else {
+        setCards([]);
+        setCardsError('Não foi possível carregar os cartões.');
+      }
+      if (summariesRes.status === 'fulfilled') {
+        const limits: Record<string, number> = {};
+        for (const item of summariesRes.value) limits[item.card.id] = item.availableLimit;
+        setCardLimits(limits);
+      } else {
+        setCardLimits({});
+      }
+      setIsLoadingData(false);
+    })();
+    return () => {
+      cancelled = true;
+      // Na próxima abertura o primeiro quadro já mostra o carregamento (sem formulário vazio).
+      setIsLoadingData(true);
+    };
+  }, [userId, visible]);
 
   useEffect(() => {
     if (!visible) return;
 
     onOpened?.();
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (isSaving) return true;
       onClose();
       return true;
     });
 
     return () => subscription.remove();
-  }, [onClose, onOpened, visible]);
+  }, [isSaving, onClose, onOpened, visible]);
 
   if (!visible) return null;
+
+  if (isLoadingData) {
+    return (
+      <View
+        pointerEvents="box-none"
+        style={[StyleSheet.absoluteFill, { zIndex: 50, elevation: 50 }]}
+      >
+        <Pressable
+          onPress={onClose}
+          accessibilityLabel="Fechar lançamento"
+          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.6)' }]}
+        />
+        <View className="flex-1 items-center justify-center" pointerEvents="none">
+          <ActivityIndicator size="large" color="#FFFFFF" />
+        </View>
+      </View>
+    );
+  }
 
   return (
     <TransactionForm
@@ -217,12 +240,13 @@ export function TransactionModal({
       transaction={transaction ?? null}
       cardTransaction={cardTransaction ?? null}
       isEditing={isEditing}
-      accounts={accountsResult.accounts}
-      accountsError={accountsResult.error}
-      cards={cardsResult.cards}
-      cardsError={cardsResult.error}
-      localDetails={localDetailsResult.details}
-      localDetailsError={localDetailsResult.error}
+      accounts={accounts}
+      accountsError={accountsError}
+      cards={cards}
+      cardsError={cardsError}
+      cardLimits={cardLimits}
+      isSaving={isSaving}
+      setIsSaving={setIsSaving}
       onClose={onClose}
       onSaved={onSaved}
       colors={colors}
@@ -242,8 +266,9 @@ function TransactionForm({
   accountsError,
   cards,
   cardsError,
-  localDetails,
-  localDetailsError,
+  cardLimits,
+  isSaving,
+  setIsSaving,
   onClose,
   onSaved,
   colors,
@@ -255,16 +280,26 @@ function TransactionForm({
   transaction: Transaction | null;
   cardTransaction: CreditCardTransaction | null;
   isEditing: boolean;
-  accounts: ReturnType<typeof getAccountsByUser>;
+  accounts: Account[];
   accountsError: string | null;
-  cards: ReturnType<typeof getCreditCardsByUser>;
+  cards: CreditCardRecord[];
   cardsError: string | null;
-  localDetails: TransactionLocalDetails;
-  localDetailsError: string | null;
+  cardLimits: Record<string, number>;
+  isSaving: boolean;
+  setIsSaving: React.Dispatch<React.SetStateAction<boolean>>;
   onClose: () => void;
   onSaved: () => void;
   colors: ReturnType<typeof useAppTheme>['colors'];
 }) {
+  const activeAccounts = useMemo(
+    () => accounts.filter((a) => !a.is_archived),
+    [accounts]
+  );
+  const activeCards = useMemo(
+    () => cards.filter((c) => !c.is_archived),
+    [cards]
+  );
+
   const [type, setType] = useState<TransactionModalMode>(initialType);
   const [amount, setAmount] = useState(
     cardTransaction
@@ -277,10 +312,10 @@ function TransactionForm({
     cardTransaction?.description ?? transaction?.description ?? ''
   );
   const [accountId, setAccountId] = useState(
-    transaction?.account_id ?? initialAccountId ?? accounts[0]?.id ?? ''
+    transaction?.account_id ?? initialAccountId ?? activeAccounts[0]?.id ?? ''
   );
   const [cardId, setCardId] = useState(
-    cardTransaction?.credit_card_id ?? initialCardId ?? cards[0]?.id ?? ''
+    cardTransaction?.credit_card_id ?? initialCardId ?? activeCards[0]?.id ?? ''
   );
   const [destinationAccountId, setDestinationAccountId] = useState(
     transaction?.destination_account_id ?? ''
@@ -290,47 +325,28 @@ function TransactionForm({
   );
   const [date, setDate] = useState(
     cardTransaction?.purchase_date.slice(0, 10) ??
-      transaction?.date.slice(0, 10) ??
+      transaction?.transaction_date.slice(0, 10) ??
       getLocalDate()
   );
   const [isPaid, setIsPaid] = useState(transaction?.is_paid ?? true);
-  const [isIgnored, setIsIgnored] = useState(
-    cardTransaction?.is_ignored ?? transaction?.is_ignored ?? false
-  );
   const [installments, setInstallments] = useState(1);
   const [repeatCount, setRepeatCount] = useState('2');
   const [repeatMode, setRepeatMode] = useState<'monthly' | 'weekly' | 'installments'>('monthly');
   const [isRepeating, setIsRepeating] = useState(false);
-  const [notes, setNotes] = useState(transaction?.notes ?? '');
+  const [notes, setNotes] = useState(transaction?.notes ?? cardTransaction?.notes ?? '');
   const [isMoreDetailsVisible, setIsMoreDetailsVisible] = useState(false);
-  const [selectedTagIds, setSelectedTagIds] = useState<string[]>(localDetails.tagIds);
-  const tagsResult = useMemo(() => {
-    try {
-      return { tags: getTagsByUser(userId), error: null };
-    } catch (error) {
-      return {
-        tags: [] as Tag[],
-        error: error instanceof Error ? error.message : 'Não foi possível carregar os marcadores.',
-      };
-    }
-  }, [userId]);
-  const [tags, setTags] = useState<Tag[]>(tagsResult.tags);
-  const [tagsError, setTagsError] = useState<string | null>(tagsResult.error);
-  const [newTagName, setNewTagName] = useState('');
-  const [isCreatingTag, setIsCreatingTag] = useState(false);
-  const [reminderAt, setReminderAt] = useState(localDetails.reminderAt ?? '');
-  const [attachmentUri, setAttachmentUri] = useState(localDetails.attachmentUri);
-  const [attachmentName, setAttachmentName] = useState(localDetails.attachmentName);
   const [pickerSheet, setPickerSheet] = useState<
     'category' | 'account' | 'destination' | 'card' | null
   >(null);
   const [isCalendarVisible, setIsCalendarVisible] = useState(false);
   const [calendarMonth, setCalendarMonth] = useState(() => {
-    const initialDate = transaction?.date.slice(0, 10) ?? getLocalDate();
+    const initialDate =
+      cardTransaction?.purchase_date.slice(0, 10) ??
+      transaction?.transaction_date.slice(0, 10) ??
+      getLocalDate();
     const [year, month] = initialDate.split('-').map(Number);
     return new Date(year, month - 1, 1);
   });
-  const [isSaving, setIsSaving] = useState(false);
   const [tabsWidth, setTabsWidth] = useState(0);
 
   const typeIndex = Math.max(0, TRANSACTION_TYPES.findIndex((option) => option.value === type));
@@ -363,22 +379,36 @@ function TransactionForm({
     return () => subscription.remove();
   }, [pickerSheet]);
 
-  const categoriesResult = useMemo(() => {
-    if (type === 'transfer') return { categories: [] as Category[], error: null };
-    try {
-      return {
-        categories: getCategoriesByUser(userId, type === 'income' ? 'income' : 'expense'),
-        error: null,
-      };
-    } catch {
-      return { categories: [], error: 'Não foi possível carregar as categorias.' };
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [categoriesError, setCategoriesError] = useState<string | null>(null);
+  useEffect(() => {
+    if (type === 'transfer') {
+      setCategories([]);
+      setCategoriesError(null);
+      return undefined;
     }
+    let cancelled = false;
+    (async () => {
+      try {
+        const list = await getCategoriesByUser(userId, type === 'income' ? 'income' : 'expense');
+        if (cancelled) return;
+        setCategories(list);
+        setCategoriesError(null);
+      } catch {
+        if (cancelled) return;
+        setCategories([]);
+        setCategoriesError('Não foi possível carregar as categorias.');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [type, userId]);
 
   const parsedAmount = parseCurrencyMaskBRL(amount);
   const typeColor = getTransactionColor(type);
-  const selectedCardId = cardId || cards[0]?.id || '';
-  const selectedCategory = categoriesResult.categories.find(
+  const selectedCardId = cardId || activeCards[0]?.id || '';
+  const selectedCategory = categories.find(
     (category) => category.id === categoryId
   );
   const selectedCard = cards.find((card) => card.id === selectedCardId);
@@ -386,23 +416,12 @@ function TransactionForm({
   const selectedDestinationAccount = accounts.find(
     (account) => account.id === destinationAccountId
   );
-  const cardLimitResult = useMemo(() => {
-    if (!selectedCard) return { availableLimit: 0, error: null };
-    try {
-      return {
-        availableLimit: getCreditCardInvoicesAndItems(selectedCard.id, userId).availableLimit,
-        error: null,
-      };
-    } catch (error) {
-      return {
-        availableLimit: 0,
-        error:
-          error instanceof Error
-            ? error.message
-            : 'Não foi possível consultar o limite disponível.',
-      };
-    }
-  }, [selectedCard, userId]);
+  // Ao editar uma compra no cartão, o valor original já está descontado do limite.
+  const editingCardAmount =
+    cardTransaction && cardTransaction.credit_card_id === selectedCardId
+      ? Math.abs(Number(cardTransaction.amount))
+      : 0;
+  const availableCardLimit = (cardLimits[selectedCardId] ?? 0) + editingCardAmount;
   const calendarCells = useMemo<(number | null)[]>(() => {
     const year = calendarMonth.getFullYear();
     const month = calendarMonth.getMonth();
@@ -414,51 +433,25 @@ function TransactionForm({
     ];
   }, [calendarMonth]);
 
+  function triggerSelectionHaptic() {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => undefined);
+    }
+  }
+
+  function handleSafeClose() {
+    if (isSaving) return;
+    onClose();
+  }
+
   function selectType(nextType: TransactionModalMode) {
+    triggerSelectionHaptic();
     setType(nextType);
     setCategoryId(null);
   }
 
-  async function pickAttachment() {
-    try {
-      const result = await DocumentPicker.getDocumentAsync({
-        type: ['image/*', 'application/pdf'],
-        multiple: false,
-        copyToCacheDirectory: true,
-      });
-      if (result.canceled) return;
-      const asset = result.assets[0];
-      setAttachmentUri(asset.uri);
-      setAttachmentName(asset.name);
-    } catch (error) {
-      Alert.alert(
-        'Não foi possível anexar o comprovante',
-        error instanceof Error ? error.message : 'Tente selecionar o arquivo novamente.'
-      );
-    }
-  }
-
-  function createQuickTag() {
-    try {
-      const tag = createTagOffline(userId, newTagName);
-      setTags((current) =>
-        current.some((existing) => existing.id === tag.id) ? current : [...current, tag]
-      );
-      setSelectedTagIds((current) =>
-        current.includes(tag.id) ? current : [...current, tag.id]
-      );
-      setNewTagName('');
-      setIsCreatingTag(false);
-      setTagsError(null);
-    } catch (error) {
-      Alert.alert(
-        'Não foi possível criar o marcador',
-        error instanceof Error ? error.message : 'Tente novamente.'
-      );
-    }
-  }
-
   function selectPickerOption(id: string) {
+    triggerSelectionHaptic();
     if (pickerSheet === 'category') setCategoryId(id === '__none__' ? null : id);
     if (pickerSheet === 'account') setAccountId(id);
     if (pickerSheet === 'destination') setDestinationAccountId(id);
@@ -471,18 +464,11 @@ function TransactionForm({
     setIsCalendarVisible(false);
   }
 
-  function validateAndSave() {
-    if (localDetailsError) {
-      Alert.alert('Detalhes indisponíveis', localDetailsError);
-      return;
-    }
+  async function validateAndSave() {
+    if (isSaving) return;
     if (type === 'card_expense') {
       if (cardsError) {
         Alert.alert('Cartões indisponíveis', cardsError);
-        return;
-      }
-      if (cardLimitResult.error) {
-        Alert.alert('Limite indisponível', cardLimitResult.error);
         return;
       }
       if (!cards.some((card) => card.id === selectedCardId)) {
@@ -512,11 +498,11 @@ function TransactionForm({
       Alert.alert('Valor inválido', 'Informe um valor válido maior que zero.');
       return;
     }
-    if (type === 'card_expense' && parsedAmount > cardLimitResult.availableLimit) {
+    if (type === 'card_expense' && parsedAmount > availableCardLimit) {
       Alert.alert(
         'Limite insuficiente',
         `O valor informado excede o limite disponível de ${numberToCurrencyMaskBRL(
-          cardLimitResult.availableLimit
+          availableCardLimit
         )}.`
       );
       return;
@@ -541,39 +527,32 @@ function TransactionForm({
 
     setIsSaving(true);
     try {
-      const localTransactionDetails: TransactionLocalDetails = {
-        tagIds: selectedTagIds,
-        reminderAt: reminderAt.trim() || null,
-        attachmentUri,
-        attachmentName,
-      };
       const fallbackDescription =
         selectedCategory?.name ??
         (type === 'income' ? 'Receita' : type === 'transfer' ? 'Transferência' : 'Despesa');
 
       if (type === 'card_expense') {
         if (cardTransaction) {
-          updateCardExpenseOffline(cardTransaction.id, userId, {
+          await updateCardExpense({
+            id: cardTransaction.id,
+            userId,
             creditCardId: selectedCardId,
             categoryId,
             description: description.trim() || fallbackDescription,
             amount: parsedAmount,
+            notes,
             purchaseDate: date,
-            isIgnored,
-            localDetails: localTransactionDetails,
           });
         } else {
-          createCardExpenseOffline({
+          await createCardExpense({
             userId,
-            cardId: selectedCardId,
+            creditCardId: selectedCardId,
             categoryId,
             description: description.trim() || fallbackDescription,
-            totalAmount: parsedAmount,
-            date,
-            installments,
+            amount: parsedAmount,
             notes,
-            isIgnored,
-            localDetails: localTransactionDetails,
+            purchaseDate: date,
+            installments,
           });
         }
       } else {
@@ -582,22 +561,30 @@ function TransactionForm({
           type,
           description: description.trim() || fallbackDescription,
           amount: parsedAmount,
-          date,
+          transactionDate: date,
           accountId,
           destinationAccountId: type === 'transfer' ? destinationAccountId : null,
           categoryId: type === 'transfer' ? null : categoryId,
           isPaid,
-          isIgnored,
           notes,
-          localDetails: localTransactionDetails,
         };
         if (transaction) {
-          updateTransactionOffline(transaction.id, input);
+          await updateTransaction({ id: transaction.id, ...input, isFixed: transaction.is_fixed });
         } else {
-          createTransactionOffline({
+          const isInstallmentsRepeat = isRepeating && repeatMode === 'installments';
+          const effectiveAmount = isInstallmentsRepeat
+            ? Number((parsedAmount / parsedRepeatCount).toFixed(2))
+            : parsedAmount;
+          const baseDescription = description.trim() || fallbackDescription;
+          const effectiveDescription = isInstallmentsRepeat
+            ? `${baseDescription} (1/${parsedRepeatCount})`
+            : baseDescription;
+          await createTransaction({
             ...input,
-            repeatMonths: parsedRepeatCount,
-            repeatMode: isRepeating ? repeatMode : 'monthly',
+            amount: effectiveAmount,
+            description: effectiveDescription,
+            recurrenceType: isRepeating ? (repeatMode === 'weekly' ? 'weekly' : 'monthly') : 'none',
+            recurrenceCount: parsedRepeatCount,
           });
         }
       }
@@ -614,33 +601,46 @@ function TransactionForm({
     }
   }
 
+  async function runDelete(deleteAllInstallments: boolean) {
+    setIsSaving(true);
+    try {
+      if (cardTransaction) {
+        await deleteCardExpense(cardTransaction.id, userId, deleteAllInstallments);
+      } else if (transaction) {
+        await deleteTransaction(transaction.id, userId);
+      }
+      onSaved();
+      onClose();
+    } catch (error) {
+      Alert.alert(
+        'Não foi possível excluir',
+        error instanceof Error ? error.message : 'Ocorreu um erro ao excluir o lançamento.'
+      );
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
   function confirmDelete() {
-    if (!transaction && !cardTransaction) return;
+    if (!transaction && !cardTransaction || isSaving) return;
+    if (cardTransaction && cardTransaction.installment_total > 1) {
+      Alert.alert(
+        'Excluir compra parcelada?',
+        `Esta compra tem ${cardTransaction.installment_total} parcelas.`,
+        [
+          { text: 'Cancelar', style: 'cancel' },
+          { text: 'Somente esta parcela', style: 'destructive', onPress: () => void runDelete(false) },
+          { text: 'Todas as parcelas', style: 'destructive', onPress: () => void runDelete(true) },
+        ]
+      );
+      return;
+    }
     Alert.alert(
       'Excluir lançamento?',
       'O saldo da conta será atualizado e esta ação não poderá ser desfeita.',
       [
         { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Excluir',
-          style: 'destructive',
-          onPress: () => {
-            try {
-              if (cardTransaction) {
-                deleteCardExpenseOffline(cardTransaction.id, userId);
-              } else if (transaction) {
-                deleteTransactionOffline(transaction.id, userId);
-              }
-              onSaved();
-              onClose();
-            } catch (error) {
-              Alert.alert(
-                'Não foi possível excluir',
-                error instanceof Error ? error.message : 'Ocorreu um erro ao excluir o lançamento.'
-              );
-            }
-          },
-        },
+        { text: 'Excluir', style: 'destructive', onPress: () => void runDelete(false) },
       ]
     );
   }
@@ -657,7 +657,8 @@ function TransactionForm({
       style={[StyleSheet.absoluteFill, { zIndex: 50, elevation: 50 }]}
     >
       <Pressable
-        onPress={onClose}
+        onPress={handleSafeClose}
+        disabled={isSaving}
         accessibilityLabel="Fechar lançamento"
         style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.6)' }]}
       />
@@ -677,7 +678,8 @@ function TransactionForm({
             >
               <View className="mb-3 flex-row items-center gap-2">
                 <Pressable
-                  onPress={onClose}
+                  onPress={handleSafeClose}
+                  disabled={isSaving}
                   accessibilityLabel="Fechar lançamento"
                   accessibilityRole="button"
                   className="h-11 w-11 items-center justify-center rounded-full bg-white/15"
@@ -735,12 +737,6 @@ function TransactionForm({
               keyboardShouldPersistTaps="handled"
               showsVerticalScrollIndicator={false}
             >
-              {localDetailsError ? (
-                <Text className="mb-3 rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-200">
-                  {localDetailsError}
-                </Text>
-              ) : null}
-
               {type !== 'card_expense' ? (
                 <View className="mb-4 flex-row items-center justify-between rounded-2xl bg-card-light px-4 py-3.5 dark:bg-card-dark">
                   <View className="flex-1 pr-3">
@@ -922,8 +918,8 @@ function TransactionForm({
                   <Text className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
                     Categoria
                   </Text>
-                  {categoriesResult.error ? (
-                    <Text className="mb-3 text-xs text-expense">{categoriesResult.error}</Text>
+                  {categoriesError ? (
+                    <Text className="mb-3 text-xs text-expense">{categoriesError}</Text>
                   ) : (
                     <Pressable
                       onPress={() => setPickerSheet('category')}
@@ -967,42 +963,65 @@ function TransactionForm({
                   )}
                   {selectedCard ? (
                     <Text className="mb-3 text-xs font-semibold" style={{ color: typeColor }}>
-                      Limite disponível: {numberToCurrencyMaskBRL(cardLimitResult.availableLimit)}
+                      Limite disponível: {numberToCurrencyMaskBRL(availableCardLimit)}
                     </Text>
-                  ) : null}
-                  {cardLimitResult.error ? (
-                    <Text className="mb-3 text-xs text-expense">{cardLimitResult.error}</Text>
                   ) : null}
                   <Text className="mb-2 mt-2 text-sm font-bold text-slate-900 dark:text-slate-100">
                     Parcelamento
                   </Text>
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={{ gap: 8, paddingBottom: 8 }}
-                  >
-                    {Array.from({ length: 24 }, (_, index) => index + 1).map((count) => {
-                      const selected = installments === count;
-                      return (
-                        <Pressable
-                          key={count}
-                          onPress={() => setInstallments(count)}
-                          className="min-h-11 items-center justify-center rounded-full border px-4"
-                          style={{
-                            borderColor: selected ? typeColor : colors.border,
-                            backgroundColor: selected ? `${typeColor}18` : colors.card,
-                          }}
-                        >
-                          <Text
-                            className="text-sm font-bold"
-                            style={{ color: selected ? typeColor : colors.textMuted }}
-                          >
-                            {count === 1 ? 'À vista (1x)' : `${count}x`}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </ScrollView>
+                  {cardTransaction ? (
+                    <View
+                      className="mb-2 self-start rounded-full border px-3.5 py-2"
+                      style={{
+                        borderColor: `${typeColor}40`,
+                        backgroundColor: `${typeColor}14`,
+                      }}
+                    >
+                      <Text className="text-xs font-bold" style={{ color: typeColor }}>
+                        {cardTransaction.installment_total > 1
+                          ? `Parcela ${cardTransaction.installment_number}/${cardTransaction.installment_total}`
+                          : 'Compra à vista (1/1)'}
+                      </Text>
+                    </View>
+                  ) : (
+                    <>
+                      <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator={false}
+                        contentContainerStyle={{ gap: 8, paddingBottom: 8 }}
+                      >
+                        {Array.from({ length: 24 }, (_, index) => index + 1).map((count) => {
+                          const selected = installments === count;
+                          return (
+                            <Pressable
+                              key={count}
+                              onPress={() => {
+                                triggerSelectionHaptic();
+                                setInstallments(count);
+                              }}
+                              className="min-h-11 items-center justify-center rounded-full border px-4"
+                              style={{
+                                borderColor: selected ? typeColor : colors.border,
+                                backgroundColor: selected ? `${typeColor}18` : colors.card,
+                              }}
+                            >
+                              <Text
+                                className="text-sm font-bold"
+                                style={{ color: selected ? typeColor : colors.textMuted }}
+                              >
+                                {count === 1 ? 'À vista (1x)' : `${count}x`}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </ScrollView>
+                      {installments > 1 && parsedAmount > 0 ? (
+                        <Text className="mt-1 text-xs font-bold" style={{ color: typeColor }}>
+                          {installments}x de {numberToCurrencyMaskBRL(parsedAmount / installments)}
+                        </Text>
+                      ) : null}
+                    </>
+                  )}
                   {selectedCard ? (
                     <Text className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                       A compra será adicionada à fatura conforme o fechamento do cartão.
@@ -1024,7 +1043,7 @@ function TransactionForm({
                       style={{ borderColor: colors.border, backgroundColor: colors.card }}
                     >
                       <BankBadge
-                        bankPreset={selectedAccount?.bank_preset ?? null}
+                        bankPreset={selectedAccount?.bank_code ?? null}
                         fallbackColor={selectedAccount?.color ?? colors.primary}
                         size="sm"
                         shape="circle"
@@ -1048,7 +1067,7 @@ function TransactionForm({
                         style={{ borderColor: colors.border, backgroundColor: colors.card }}
                       >
                         <BankBadge
-                          bankPreset={selectedDestinationAccount?.bank_preset ?? null}
+                          bankPreset={selectedDestinationAccount?.bank_code ?? null}
                           fallbackColor={selectedDestinationAccount?.color ?? colors.primary}
                           size="sm"
                           shape="circle"
@@ -1075,7 +1094,7 @@ function TransactionForm({
                     Mais detalhes
                   </Text>
                   <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                    Repetição, marcadores, lembrete e comprovante
+                    Repetição e observações
                   </Text>
                 </View>
                 <ChevronDown
@@ -1092,26 +1111,6 @@ function TransactionForm({
                   className="mb-4 gap-3 rounded-2xl border p-4"
                   style={{ borderColor: colors.border, backgroundColor: colors.card }}
                 >
-                  {type !== 'card_expense' ? (
-                    <View className="flex-row items-center justify-between">
-                      <View className="flex-1 pr-3">
-                        <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                          Ignorar nos relatórios
-                        </Text>
-                        <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                          Não inclui este lançamento nos totais analíticos
-                        </Text>
-                      </View>
-                      <Switch
-                        value={isIgnored}
-                        onValueChange={setIsIgnored}
-                        trackColor={{ false: colors.border, true: typeColor }}
-                        thumbColor="#FFFFFF"
-                        accessibilityLabel="Ignorar nos relatórios"
-                      />
-                    </View>
-                  ) : null}
-
                   {!isEditing && type !== 'card_expense' ? (
                     <View>
                       <View className="flex-row items-center justify-between">
@@ -1138,7 +1137,10 @@ function TransactionForm({
                               return (
                                 <Pressable
                                   key={mode}
-                                  onPress={() => setRepeatMode(mode)}
+                                  onPress={() => {
+                                    triggerSelectionHaptic();
+                                    setRepeatMode(mode);
+                                  }}
                                   accessibilityRole="button"
                                   accessibilityState={{ selected }}
                                   className="flex-1 items-center rounded-full border px-2 py-2.5"
@@ -1169,140 +1171,21 @@ function TransactionForm({
                               className="h-10 w-16 rounded-xl border border-slate-200 px-3 text-center text-sm font-bold text-slate-900 dark:border-slate-700 dark:text-slate-100"
                             />
                           </View>
+                          {parsedAmount > 0 && Number(repeatCount) >= 2 ? (
+                            <Text className="mt-2 text-xs font-semibold" style={{ color: typeColor }}>
+                              {repeatMode === 'installments'
+                                ? `Parcelado em ${repeatCount}x de ${numberToCurrencyMaskBRL(
+                                    Number((parsedAmount / Number(repeatCount)).toFixed(2))
+                                  )}`
+                                : `${repeatMode === 'weekly' ? 'Semanal' : 'Mensal'}: ${repeatCount}x de ${numberToCurrencyMaskBRL(
+                                    parsedAmount
+                                  )}`}
+                            </Text>
+                          ) : null}
                         </>
                       ) : null}
                     </View>
                   ) : null}
-
-                  <View>
-                    <View className="mb-2 flex-row items-center justify-between">
-                      <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                        Marcadores
-                      </Text>
-                      <Pressable
-                        onPress={() => setIsCreatingTag((current) => !current)}
-                        accessibilityRole="button"
-                        className="flex-row items-center gap-1"
-                      >
-                        <Plus size={16} color={typeColor} />
-                        <Text className="text-xs font-bold" style={{ color: typeColor }}>
-                          Novo
-                        </Text>
-                      </Pressable>
-                    </View>
-                    {tagsError ? (
-                      <Text className="mb-2 text-xs text-expense">{tagsError}</Text>
-                    ) : tags.length === 0 ? (
-                      <Text className="text-xs text-slate-500 dark:text-slate-400">
-                        Nenhum marcador cadastrado.
-                      </Text>
-                    ) : (
-                      <View className="flex-row flex-wrap gap-2">
-                        {tags.map((tag) => {
-                          const selected = selectedTagIds.includes(tag.id);
-                          return (
-                            <Pressable
-                              key={tag.id}
-                              onPress={() =>
-                                setSelectedTagIds((current) =>
-                                  selected
-                                    ? current.filter((id) => id !== tag.id)
-                                    : [...current, tag.id]
-                                )
-                              }
-                              accessibilityRole="button"
-                              accessibilityState={{ selected }}
-                              className="rounded-full border px-3 py-2"
-                              style={{
-                                borderColor: selected ? typeColor : colors.border,
-                                backgroundColor: selected ? `${typeColor}18` : colors.background,
-                              }}
-                            >
-                              <Text
-                                className="text-xs font-bold"
-                                style={{ color: selected ? typeColor : colors.text }}
-                              >
-                                {tag.name}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-                    )}
-                    {isCreatingTag ? (
-                      <View className="mt-2 flex-row gap-2">
-                        <TextInput
-                          value={newTagName}
-                          onChangeText={setNewTagName}
-                          placeholder="Nome do marcador"
-                          placeholderTextColor={colors.textMuted}
-                          accessibilityLabel="Nome do novo marcador"
-                          maxLength={40}
-                          className="min-h-11 flex-1 rounded-xl border border-slate-200 px-3 text-sm text-slate-900 dark:border-slate-700 dark:text-slate-100"
-                        />
-                        <Pressable
-                          onPress={createQuickTag}
-                          disabled={!newTagName.trim()}
-                          accessibilityRole="button"
-                          className="min-h-11 items-center justify-center rounded-xl px-4"
-                          style={{ backgroundColor: typeColor, opacity: newTagName.trim() ? 1 : 0.5 }}
-                        >
-                          <Check size={18} color="#FFFFFF" />
-                        </Pressable>
-                      </View>
-                    ) : null}
-                  </View>
-
-                  <View>
-                    <Text className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
-                      Lembrete
-                    </Text>
-                    <View className="flex-row items-center rounded-xl border px-3" style={{ borderColor: colors.border }}>
-                      <Bell size={17} color={colors.textMuted} />
-                      <TextInput
-                        value={reminderAt}
-                        onChangeText={setReminderAt}
-                        placeholder="AAAA-MM-DD (opcional)"
-                        placeholderTextColor={colors.textMuted}
-                        accessibilityLabel="Data do lembrete"
-                        keyboardType="numbers-and-punctuation"
-                        className="min-h-12 flex-1 px-3 text-sm text-slate-900 dark:text-slate-100"
-                      />
-                      {reminderAt ? (
-                        <Pressable onPress={() => setReminderAt('')} accessibilityLabel="Limpar lembrete">
-                          <X size={17} color={colors.textMuted} />
-                        </Pressable>
-                      ) : null}
-                    </View>
-                  </View>
-
-                  <View>
-                    <Text className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
-                      Comprovante
-                    </Text>
-                    <Pressable
-                      onPress={pickAttachment}
-                      accessibilityRole="button"
-                      className="min-h-12 flex-row items-center rounded-xl border px-3"
-                      style={{ borderColor: colors.border, backgroundColor: colors.background }}
-                    >
-                      <FileText size={18} color={typeColor} />
-                      <Text className="ml-2 flex-1 text-sm text-slate-700 dark:text-slate-200" numberOfLines={1}>
-                        {attachmentName ?? 'Anexar imagem ou PDF'}
-                      </Text>
-                      {attachmentUri ? (
-                        <Pressable
-                          onPress={() => {
-                            setAttachmentUri(null);
-                            setAttachmentName(null);
-                          }}
-                          accessibilityLabel="Remover comprovante"
-                        >
-                          <Trash2 size={17} color="#DC2626" />
-                        </Pressable>
-                      ) : null}
-                    </Pressable>
-                  </View>
 
                   <View>
                     <Text className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
@@ -1337,7 +1220,7 @@ function TransactionForm({
               style={{ borderColor: colors.border, backgroundColor: colors.background }}
             >
               <Pressable
-                onPress={validateAndSave}
+                onPress={() => void validateAndSave()}
                 disabled={isSaving}
                 accessibilityRole="button"
                 className="flex-row items-center justify-center gap-2 rounded-2xl py-4 active:opacity-80"
@@ -1376,6 +1259,9 @@ function TransactionForm({
                   className="max-h-[78%] rounded-t-3xl px-5 pb-6 pt-3"
                   style={{ backgroundColor: colors.background }}
                 >
+                  <View className="mb-3 items-center">
+                    <View className="h-1.5 w-12 rounded-full bg-slate-300 dark:bg-slate-600" />
+                  </View>
                   <View className="mb-4 flex-row items-center justify-between">
                     <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
                       {pickerSheet === 'category'
@@ -1410,7 +1296,7 @@ function TransactionForm({
                           </Text>
                           {categoryId === null ? <Check size={18} color={typeColor} /> : null}
                         </Pressable>
-                        {categoriesResult.categories.map((category) => {
+                        {categories.map((category) => {
                           const Icon = getCategoryIcon(category.icon);
                           const selected = category.id === categoryId;
                           return (
@@ -1437,7 +1323,7 @@ function TransactionForm({
                         })}
                       </>
                     ) : pickerSheet === 'card' ? (
-                      cards.filter((card) => !card.is_archived).map((card) => (
+                      activeCards.map((card) => (
                         <Pressable
                           key={card.id}
                           onPress={() => selectPickerOption(card.id)}
@@ -1450,13 +1336,13 @@ function TransactionForm({
                           </View>
                           <View className="ml-3 flex-1">
                             <Text className="text-sm font-semibold" style={{ color: colors.text }}>{card.name}</Text>
-                            <Text className="text-xs" style={{ color: colors.textMuted }}>{card.brand_preset ?? 'Cartão'}</Text>
+                            <Text className="text-xs" style={{ color: colors.textMuted }}>{card.brand || 'Cartão'}</Text>
                           </View>
                           {card.id === selectedCardId ? <Check size={18} color={typeColor} /> : null}
                         </Pressable>
                       ))
                     ) : (
-                      accounts.map((account) => (
+                      activeAccounts.map((account) => (
                         <Pressable
                           key={account.id}
                           onPress={() => selectPickerOption(account.id)}
@@ -1465,7 +1351,7 @@ function TransactionForm({
                           style={{ backgroundColor: colors.card }}
                         >
                           <BankBadge
-                            bankPreset={account.bank_preset}
+                            bankPreset={account.bank_code}
                             fallbackColor={account.color}
                             size="md"
                             shape="circle"
@@ -1479,12 +1365,12 @@ function TransactionForm({
                         </Pressable>
                       ))
                     )}
-                    {pickerSheet === 'card' && cards.filter((card) => !card.is_archived).length === 0 ? (
+                    {pickerSheet === 'card' && activeCards.length === 0 ? (
                       <Text className="py-6 text-center text-sm" style={{ color: colors.textMuted }}>
                         Nenhum cartão ativo. Cadastre um cartão para continuar.
                       </Text>
                     ) : null}
-                    {(pickerSheet === 'account' || pickerSheet === 'destination') && accounts.length === 0 ? (
+                    {(pickerSheet === 'account' || pickerSheet === 'destination') && activeAccounts.length === 0 ? (
                       <Text className="py-6 text-center text-sm" style={{ color: colors.textMuted }}>
                         Nenhuma conta cadastrada.
                       </Text>

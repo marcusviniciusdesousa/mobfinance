@@ -1,4 +1,5 @@
-import { Platform } from 'react-native';
+import 'react-native-url-polyfill/auto';
+import { AppState, Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import { createClient } from '@supabase/supabase-js';
 
@@ -114,3 +115,36 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
     detectSessionInUrl: false,
   },
 });
+
+// Em React Native o refresh automático do token deve acompanhar o ciclo de vida do app.
+AppState.addEventListener('change', (state) => {
+  if (state === 'active') {
+    void supabase.auth.startAutoRefresh();
+  } else {
+    void supabase.auth.stopAutoRefresh();
+  }
+});
+
+/**
+ * Ping leve ao endpoint de saúde do Supabase Auth. Uma resposta HTTP com status < 500
+ * e `content-type` diferente de `text/html` prova que o servidor é alcançável;
+ * erro de rede, timeout, 5xx ou HTML (captive portal de Wi-Fi) = inalcançável.
+ */
+export async function checkSupabaseReachable(timeoutMs = 5000): Promise<boolean> {
+  if (!SUPABASE_URL) return true; // sem configuração não há o que verificar
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${SUPABASE_URL}/auth/v1/health`, {
+      method: 'GET',
+      headers: { apikey: SUPABASE_KEY },
+      signal: controller.signal,
+    });
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    return response.status < 500 && !contentType.includes('text/html');
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}

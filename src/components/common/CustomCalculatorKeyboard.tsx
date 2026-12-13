@@ -13,6 +13,7 @@ import {
   BackHandler,
   NativeScrollEvent,
   NativeSyntheticEvent,
+  Platform,
   Pressable,
   ScrollView,
   ScrollViewProps,
@@ -21,6 +22,7 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, {
   cancelAnimation,
@@ -194,15 +196,28 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
     [closeKeyboard, keyboardHeight, openKeyboard, session?.draft, session?.id]
   );
 
+  function triggerLightHaptic() {
+    if (Platform.OS !== 'web') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+    }
+  }
+
   function updateDraft(key: string) {
+    triggerLightHaptic();
     setSession((current) => {
       if (!current) return current;
 
       if (/^\d$/.test(key)) {
-        const draft = current.replaceNextDigit
-          ? key
-          : `${current.draft}${key}`;
-        const operand = draft.split(/[+\-*/]/).pop() ?? '';
+        let draft: string;
+        if (current.replaceNextDigit) {
+          draft = key;
+        } else {
+          const operatorMatch = current.draft.match(/^(.*[+\-*/]\s*)?(.*)$/);
+          const prefix = operatorMatch?.[1] ?? '';
+          const currentOperand = operatorMatch?.[2] ?? '';
+          draft = currentOperand === '0' ? `${prefix}${key}` : `${current.draft}${key}`;
+        }
+        const operand = draft.split(/[+\-*/]/).pop()?.trim() ?? '';
         const decimalPart = operand.split(',')[1];
         if (!current.replaceNextDigit && decimalPart && decimalPart.length > 2) {
           return current;
@@ -214,10 +229,12 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
         if (current.replaceNextDigit) {
           return { ...current, draft: '0,', replaceNextDigit: false };
         }
-        const operand = current.draft.split(/[+\-*/]/).pop() ?? '';
-        return operand.includes(',')
-          ? current
-          : { ...current, draft: `${current.draft},`, replaceNextDigit: false };
+        const operand = current.draft.split(/[+\-*/]/).pop()?.trim() ?? '';
+        if (operand.includes(',')) {
+          return current;
+        }
+        const nextDraft = operand === '' ? `${current.draft}0,` : `${current.draft},`;
+        return { ...current, draft: nextDraft, replaceNextDigit: false };
       }
 
       if (key === 'C') {
@@ -239,7 +256,7 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
       return {
         ...current,
         draft: `${withoutTrailingOperator} ${operator} `,
-        replaceNextDigit: true,
+        replaceNextDigit: false,
       };
     });
   }
@@ -248,9 +265,12 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
     if (!session) return;
     const result = evaluateAmountExpression(session.draft);
     if (result === null) return;
+    triggerLightHaptic();
     session.onConfirm(result);
     closeKeyboard();
   }
+
+  const isDraftInvalid = Boolean(session && evaluateAmountExpression(session.draft) === null);
 
   return (
     <CalculatorKeyboardContext.Provider value={contextValue}>
@@ -321,12 +341,12 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
                   </Pressable>
                   <Pressable
                     onPress={confirmValue}
-                    disabled={evaluateAmountExpression(session?.draft ?? '') === null}
+                    disabled={isDraftInvalid}
                     accessibilityRole="button"
                     accessibilityLabel="Confirmar valor"
                     className="h-11 flex-row items-center justify-center gap-1 rounded-xl bg-primary px-3"
                     style={{
-                      opacity: evaluateAmountExpression(session?.draft ?? '') === null ? 0.5 : 1,
+                      opacity: isDraftInvalid ? 0.5 : 1,
                     }}
                   >
                     <Check size={15} color="#FFFFFF" />
@@ -343,6 +363,14 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
                 </View>
               </View>
 
+              {isDraftInvalid ? (
+                <Text
+                  className="mb-1.5 text-right text-xs font-semibold"
+                  style={{ color: colors.expense }}
+                >
+                  Expressão incompleta ou divisão por zero
+                </Text>
+              ) : null}
               <Text
                 numberOfLines={1}
                 className="mb-3 rounded-xl bg-background-light px-4 py-4 text-right text-2xl font-extrabold text-slate-900 dark:bg-background-dark dark:text-slate-100"

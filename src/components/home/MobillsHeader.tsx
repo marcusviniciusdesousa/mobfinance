@@ -14,10 +14,6 @@ interface MobillsHeaderProps {
   initials: string;
   monthLabel: string;
   hideBalances: boolean;
-  isOnline: boolean;
-  isSyncing: boolean;
-  pendingCount: number;
-  hasSyncError: boolean;
   showBalanceToggle?: boolean;
   topPadding?: number;
   onPressAvatar: () => void;
@@ -31,10 +27,6 @@ export function MobillsHeader({
   initials,
   monthLabel,
   hideBalances,
-  isOnline,
-  isSyncing,
-  pendingCount,
-  hasSyncError,
   showBalanceToggle = true,
   topPadding,
   onPressAvatar,
@@ -47,12 +39,6 @@ export function MobillsHeader({
   const insets = useSafeAreaInsets();
   const monthTextWidth = Math.max(100, Math.min(132, width - 220));
   const resolvedTopPadding = topPadding ?? Math.max(insets.top, 24) + 12;
-  const statusDotColor = hasSyncError
-    ? '#FCA5A5'
-    : !isOnline || pendingCount > 0 || isSyncing
-      ? '#FDE68A'
-      : null;
-
   return (
     <View
       className="flex-row items-center justify-between px-5 pb-4"
@@ -111,19 +97,14 @@ export function MobillsHeader({
         >
           <Settings size={18} color="#FFFFFF" />
 
-          {statusDotColor ? (
-            <View
-              className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full"
-              style={{ backgroundColor: statusDotColor }}
-            />
-          ) : null}
         </Pressable>
 
         {showBalanceToggle ? (
           <Pressable
             onPress={onToggleHideBalances}
             hitSlop={8}
-            className="h-9 w-9 items-center justify-center rounded-full bg-white/10 active:opacity-75"
+            className="h-11 w-11 items-center justify-center rounded-full bg-white/10 active:opacity-75"
+            accessibilityRole="button"
             accessibilityLabel={hideBalances ? 'Exibir saldos' : 'Ocultar saldos'}
           >
             {hideBalances ? (
