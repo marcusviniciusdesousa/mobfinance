@@ -9,6 +9,7 @@ import { AuthProvider } from '@/services/auth/AuthProvider';
 import { ThemeProvider, useAppTheme } from '@/theme/ThemeProvider';
 import { OfflineBlocker } from '@/components/common/OfflineBlocker';
 import { CustomCalculatorKeyboard } from '@/components/common/CustomCalculatorKeyboard';
+import { FeedbackProvider } from '@/components/common/FeedbackProvider';
 
 const RootNavigator = () => {
   const { isDark, colors } = useAppTheme();
@@ -34,9 +35,11 @@ export default function RootLayout() {
     <GestureHandlerRootView style={{ flex: 1 }}>
       <SafeAreaProvider>
         <ThemeProvider>
-          <AuthProvider>
-            <RootNavigator />
-          </AuthProvider>
+          <FeedbackProvider>
+            <AuthProvider>
+              <RootNavigator />
+            </AuthProvider>
+          </FeedbackProvider>
         </ThemeProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>

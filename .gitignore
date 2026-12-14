@@ -40,5 +40,9 @@ yarn-error.*
 /ios
 /android
 .env 
-documentacao/ 
-documenta��o/
+documentacao/*.txt
+documenta��o/*.txt
+documentação/*.txt
+documentacao/senha supabase*.txt
+documenta��o/senha supabase*.txt
+documentação/senha supabase*.txt

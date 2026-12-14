@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -31,10 +30,11 @@ import {
   Undo2,
   X,
 } from 'lucide-react-native';
+import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
+import { ENTITY_COLOR_PALETTE } from '@/constants/categoryIcons';
 import { useOnDataChanged } from '@/services/dataRefresh';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
-// ATENÇÃO: ajuste o caminho/API abaixo se o seu hook tiver outro formato (ver observações na resposta).
 import { useTransactionModal } from '@/components/transactions/TransactionModalProvider';
 import {
   createCardRefund,
@@ -63,11 +63,6 @@ type CardForm = {
   color: string;
   defaultAccountId: string | null;
 };
-
-const CARD_COLORS = [
-  '#820AD1', '#FF7A00', '#0038A8', '#CC092F',
-  '#111111', '#059669', '#2563EB', '#D97706',
-];
 
 // -----------------------------------------------------------------------------
 // Helpers
@@ -147,7 +142,7 @@ const initialCardForm = (accountId: string | null = null): CardForm => ({
   creditLimit: 0,
   closingDay: '10',
   dueDay: '17',
-  color: CARD_COLORS[0],
+  color: ENTITY_COLOR_PALETTE[0],
   defaultAccountId: accountId,
 });
 
@@ -241,6 +236,8 @@ export default function CardsScreen() {
 
   const { user } = useAuth();
   const { colors, isDark } = useAppTheme();
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const { openTransactionModal } = useTransactionModal();
 
   const [cards, setCards] = useState<CardView[]>([]);
@@ -303,12 +300,16 @@ export default function CardsScreen() {
       });
     } catch (error) {
       console.error('Erro ao carregar cartões:', error);
-      Alert.alert('Erro', 'Não foi possível carregar os cartões e suas faturas.');
+      showToast({
+        type: 'error',
+        title: 'Erro ao carregar cartões',
+        message: 'Não foi possível carregar os cartões e suas faturas.',
+      });
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [user?.id]);
+  }, [showToast, user?.id]);
 
   useEffect(() => {
     void loadData();
@@ -410,7 +411,7 @@ export default function CardsScreen() {
       creditLimit: Number(card.credit_limit || 0),
       closingDay: String(card.closing_day),
       dueDay: String(card.due_day),
-      color: card.color || CARD_COLORS[0],
+      color: card.color || ENTITY_COLOR_PALETTE[0],
       defaultAccountId: card.account_id ?? null,
     });
     setCardModalVisible(true);
@@ -419,7 +420,11 @@ export default function CardsScreen() {
   const saveCard = async () => {
     if (!user?.id || savingCard) return;
     if (!cardForm.name.trim()) {
-      Alert.alert('Atenção', 'Informe o nome do cartão.');
+      showToast({
+        type: 'error',
+        title: 'Nome obrigatório',
+        message: 'Informe o nome do cartão.',
+      });
       return;
     }
     const closingDay = Math.min(31, Math.max(1, parseInt(cardForm.closingDay, 10) || 10));
@@ -444,37 +449,49 @@ export default function CardsScreen() {
       }
       setCardModalVisible(false);
       await loadData();
+      showToast({
+        type: 'success',
+        title: editingCard ? 'Cartão atualizado' : 'Cartão criado',
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Não foi possível salvar o cartão.';
-      Alert.alert('Erro', message);
+      showToast({
+        type: 'error',
+        title: 'Erro ao salvar cartão',
+        message,
+      });
     } finally {
       setSavingCard(false);
     }
   };
 
-  const deleteCard = (card: CreditCard) => {
+  const deleteCard = async (card: CreditCard) => {
     if (!user?.id) return;
-    Alert.alert(
-      'Excluir cartão',
-      `Deseja excluir o cartão "${card.name}" e suas faturas? Esta ação não pode ser desfeita.`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Excluir',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await deleteCreditCard(card.id, user.id);
-              await loadData();
-            } catch (error) {
-              const message =
-                error instanceof Error ? error.message : 'Não foi possível excluir o cartão.';
-              Alert.alert('Erro', message);
-            }
-          },
-        },
-      ]
-    );
+    const accepted = await confirm({
+      title: 'Excluir cartão?',
+      message: `Deseja excluir o cartão "${card.name}" e suas faturas? Esta ação não pode ser desfeita.`,
+      confirmText: 'Excluir',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!accepted) return;
+
+    try {
+      await deleteCreditCard(card.id, user.id);
+      await loadData();
+      showToast({
+        type: 'success',
+        title: 'Cartão excluído',
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Não foi possível excluir o cartão.';
+      showToast({
+        type: 'error',
+        title: 'Erro ao excluir cartão',
+        message,
+      });
+    }
   };
 
   // --------------------------- Pagamento de fatura ----------------------------
@@ -482,7 +499,11 @@ export default function CardsScreen() {
   const openPayModal = () => {
     if (!selectedCard || !activeInvoice) return;
     if (accounts.length === 0) {
-      Alert.alert('Nenhuma conta cadastrada', 'Cadastre uma conta antes de pagar a fatura.');
+      showToast({
+        type: 'info',
+        title: 'Nenhuma conta cadastrada',
+        message: 'Cadastre uma conta antes de pagar a fatura.',
+      });
       return;
     }
     const defaultId = selectedCard.account_id;
@@ -497,16 +518,28 @@ export default function CardsScreen() {
   const confirmPayment = async () => {
     if (!user?.id || !activeInvoice || payingInvoice) return;
     if (!payAccountId) {
-      Alert.alert('Atenção', 'Selecione a conta de origem.');
+      showToast({
+        type: 'error',
+        title: 'Conta obrigatória',
+        message: 'Selecione a conta de origem.',
+      });
       return;
     }
     if (payAmount <= 0 || payAmount > activeInvoiceRemaining + 0.001) {
-      Alert.alert('Atenção', 'Informe um valor maior que zero e não superior ao saldo da fatura.');
+      showToast({
+        type: 'error',
+        title: 'Valor inválido',
+        message: 'Informe um valor maior que zero e não superior ao saldo da fatura.',
+      });
       return;
     }
     const date = payDate.trim();
     if (!isValidISODate(date)) {
-      Alert.alert('Data inválida', 'Informe uma data real no formato AAAA-MM-DD.');
+      showToast({
+        type: 'error',
+        title: 'Data inválida',
+        message: 'Informe uma data real no formato AAAA-MM-DD.',
+      });
       return;
     }
     setPayingInvoice(true);
@@ -520,10 +553,18 @@ export default function CardsScreen() {
       });
       setPayModalVisible(false);
       await loadData();
+      showToast({
+        type: 'success',
+        title: 'Pagamento registrado',
+      });
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Não foi possível registrar o pagamento.';
-      Alert.alert('Erro', message);
+      showToast({
+        type: 'error',
+        title: 'Erro no pagamento',
+        message,
+      });
     } finally {
       setPayingInvoice(false);
     }
@@ -542,12 +583,20 @@ export default function CardsScreen() {
   const confirmRefund = async () => {
     if (!user?.id || !selectedCard || savingRefund) return;
     if (!refundDescription.trim() || refundAmount <= 0) {
-      Alert.alert('Atenção', 'Informe a descrição e um valor de estorno maior que zero.');
+      showToast({
+        type: 'error',
+        title: 'Dados inválidos',
+        message: 'Informe a descrição e um valor de estorno maior que zero.',
+      });
       return;
     }
     const date = refundDate.trim();
     if (!isValidISODate(date)) {
-      Alert.alert('Data inválida', 'Informe uma data real no formato AAAA-MM-DD.');
+      showToast({
+        type: 'error',
+        title: 'Data inválida',
+        message: 'Informe uma data real no formato AAAA-MM-DD.',
+      });
       return;
     }
     setSavingRefund(true);
@@ -562,10 +611,18 @@ export default function CardsScreen() {
       });
       setRefundModalVisible(false);
       await loadData();
+      showToast({
+        type: 'success',
+        title: 'Estorno registrado',
+      });
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Não foi possível registrar o estorno.';
-      Alert.alert('Erro', message);
+      showToast({
+        type: 'error',
+        title: 'Erro ao registrar estorno',
+        message,
+      });
     } finally {
       setSavingRefund(false);
     }
@@ -584,7 +641,11 @@ export default function CardsScreen() {
 
   const editItem = (item: CardTransaction) => {
     if (activeInvoice?.status === 'paid') {
-      Alert.alert('Fatura paga', 'Não é possível editar lançamentos de uma fatura quitada.');
+      showToast({
+        type: 'info',
+        title: 'Fatura paga',
+        message: 'Não é possível editar lançamentos de uma fatura quitada.',
+      });
       return;
     }
     openTransactionModal({
@@ -595,33 +656,41 @@ export default function CardsScreen() {
     });
   };
 
-  const deleteItem = (item: CardTransaction) => {
+  const deleteItem = async (item: CardTransaction) => {
     if (!user?.id) return;
     if (activeInvoice?.status === 'paid') {
-      Alert.alert('Fatura paga', 'Não é possível excluir lançamentos de uma fatura quitada.');
+      showToast({
+        type: 'info',
+        title: 'Fatura paga',
+        message: 'Não é possível excluir lançamentos de uma fatura quitada.',
+      });
       return;
     }
-    Alert.alert(
-      'Excluir lançamento',
-      `Deseja excluir "${item.description}"${item.installment_total > 1 ? ' e as parcelas vinculadas' : ''}?`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Excluir',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await deleteCardExpense(item.id, user.id, item.installment_total > 1);
-              await loadData();
-            } catch (error) {
-              const message =
-                error instanceof Error ? error.message : 'Não foi possível excluir o lançamento.';
-              Alert.alert('Erro', message);
-            }
-          },
-        },
-      ]
-    );
+    const accepted = await confirm({
+      title: 'Excluir lançamento?',
+      message: `Deseja excluir "${item.description}"${item.installment_total > 1 ? ' e as parcelas vinculadas' : ''}?`,
+      confirmText: 'Excluir',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!accepted) return;
+
+    try {
+      await deleteCardExpense(item.id, user.id, item.installment_total > 1);
+      await loadData();
+      showToast({
+        type: 'success',
+        title: 'Lançamento excluído',
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Não foi possível excluir o lançamento.';
+      showToast({
+        type: 'error',
+        title: 'Erro ao excluir lançamento',
+        message,
+      });
+    }
   };
 
   const status = activeInvoice ? invoiceStatus(activeInvoice, colors.primary) : null;
@@ -642,11 +711,11 @@ export default function CardsScreen() {
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
-      <View style={[styles.header, { borderBottomColor: colors.border }]}>
+      <View style={styles.header}>
         <TouchableOpacity
           onPress={() => router.back()}
           accessibilityLabel="Voltar"
-          style={[styles.iconButton, { backgroundColor: colors.card }]}
+          style={[styles.iconButton, { backgroundColor: colors.card, borderColor: colors.border, borderWidth: 1 }]}
         >
           <ArrowLeft size={22} color={colors.text} />
         </TouchableOpacity>
@@ -656,7 +725,7 @@ export default function CardsScreen() {
           accessibilityLabel="Novo cartão"
           style={[styles.iconButton, { backgroundColor: colors.primary }]}
         >
-          <Plus size={22} color="#FFFFFF" />
+          <Plus size={24} color="#FFFFFF" />
         </TouchableOpacity>
       </View>
 
@@ -669,7 +738,7 @@ export default function CardsScreen() {
       >
         {cards.length === 0 ? (
           <View style={[styles.emptyCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-            <CreditCardIcon size={46} color={colors.textMuted} />
+            <CreditCardIcon size={48} color={colors.textMuted} />
             <Text style={[styles.emptyTitle, { color: colors.text }]}>Nenhum cartão cadastrado</Text>
             <Text style={[styles.mutedText, { color: colors.textMuted }]}>
               Adicione um cartão para acompanhar limites, faturas, pagamentos e estornos.
@@ -678,7 +747,7 @@ export default function CardsScreen() {
               onPress={openCreateCard}
               style={[styles.primaryButton, { backgroundColor: colors.primary }]}
             >
-              <Plus size={19} color="#FFFFFF" />
+              <Plus size={20} color="#FFFFFF" />
               <Text style={styles.buttonText}>Novo cartão</Text>
             </TouchableOpacity>
           </View>
@@ -698,7 +767,7 @@ export default function CardsScreen() {
                     style={[
                       styles.creditCard,
                       {
-                        backgroundColor: card.color || CARD_COLORS[0],
+                        backgroundColor: card.color || ENTITY_COLOR_PALETTE[0],
                         borderWidth: selected ? 3 : 0,
                         borderColor: isDark ? '#FFFFFF' : '#111827',
                       },
@@ -706,7 +775,7 @@ export default function CardsScreen() {
                   >
                     <View style={styles.cardTop}>
                       <View style={styles.cardNameRow}>
-                        <CreditCardIcon size={21} color="#FFFFFF" />
+                        <CreditCardIcon size={22} color="#FFFFFF" />
                         <Text style={styles.cardName} numberOfLines={1}>
                           {card.name}
                         </Text>
@@ -717,14 +786,14 @@ export default function CardsScreen() {
                           hitSlop={8}
                           accessibilityLabel={`Editar cartão ${card.name}`}
                         >
-                          <Pencil size={17} color="#FFFFFF" />
+                          <Pencil size={18} color="#FFFFFF" />
                         </TouchableOpacity>
                         <TouchableOpacity
-                          onPress={() => deleteCard(card)}
+                          onPress={() => void deleteCard(card)}
                           hitSlop={8}
                           accessibilityLabel={`Excluir cartão ${card.name}`}
                         >
-                          <Trash2 size={17} color="#FFFFFF" />
+                          <Trash2 size={18} color="#FFFFFF" />
                         </TouchableOpacity>
                       </View>
                     </View>
@@ -801,7 +870,7 @@ export default function CardsScreen() {
                         },
                       ]}
                     >
-                      <Text style={{ color: active ? '#FFFFFF' : colors.text, fontWeight: '600' }}>
+                      <Text style={{ color: active ? '#FFFFFF' : colors.text, fontWeight: '700', fontSize: 14 }}>
                         {formatMonthLabel(invoice.reference_month)}
                       </Text>
                     </TouchableOpacity>
@@ -828,7 +897,7 @@ export default function CardsScreen() {
                   </View>
                   {status && (
                     <View style={[styles.statusBadge, { backgroundColor: status.background }]}>
-                      <Text style={{ color: status.color, fontWeight: '700', fontSize: 12 }}>
+                      <Text style={{ color: status.color, fontWeight: '700', fontSize: 13 }}>
                         {status.label}
                       </Text>
                     </View>
@@ -839,15 +908,15 @@ export default function CardsScreen() {
                     style={[styles.paidInfo, { backgroundColor: colors.background, borderColor: colors.border }]}
                   >
                     <View style={styles.betweenRow}>
-                      <Text style={{ color: colors.textMuted }}>Valor já pago</Text>
-                      <Text style={{ color: '#10B981', fontWeight: '700' }}>
+                      <Text style={{ color: colors.textMuted, fontSize: 14 }}>Valor já pago</Text>
+                      <Text style={{ color: '#10B981', fontWeight: '700', fontSize: 14 }}>
                         {formatCurrency(activeInvoice.paid_amount)}
                       </Text>
                     </View>
                     {activeInvoice.status !== 'paid' && (
                       <View style={[styles.betweenRow, { marginTop: 6 }]}>
-                        <Text style={{ color: colors.textMuted }}>Saldo restante</Text>
-                        <Text style={{ color: '#F59E0B', fontWeight: '700' }}>
+                        <Text style={{ color: colors.textMuted, fontSize: 14 }}>Saldo restante</Text>
+                        <Text style={{ color: '#F59E0B', fontWeight: '700', fontSize: 14 }}>
                           {formatCurrency(activeInvoiceRemaining)}
                         </Text>
                       </View>
@@ -855,7 +924,7 @@ export default function CardsScreen() {
                   </View>
                 )}
                 {activeInvoice?.due_date && (
-                  <Text style={[styles.mutedText, { color: colors.textMuted, marginTop: 10 }]}>
+                  <Text style={[styles.mutedText, { color: colors.textMuted, marginTop: 10, textAlign: 'left' }]}>
                     Vencimento em {formatDate(activeInvoice.due_date)}
                   </Text>
                 )}
@@ -865,7 +934,7 @@ export default function CardsScreen() {
                       onPress={openPayModal}
                       style={[styles.actionButton, { backgroundColor: '#10B981' }]}
                     >
-                      <CheckCircle2 size={18} color="#FFFFFF" />
+                      <CheckCircle2 size={19} color="#FFFFFF" />
                       <Text style={styles.buttonText}>Pagar fatura</Text>
                     </TouchableOpacity>
                   )}
@@ -874,13 +943,13 @@ export default function CardsScreen() {
                     style={[
                       styles.actionButton,
                       {
-                        backgroundColor: isDark ? '#374151' : '#F3F4F6',
+                        backgroundColor: colors.background,
                         borderWidth: 1,
                         borderColor: colors.border,
                       },
                     ]}
                   >
-                    <Undo2 size={18} color={colors.text} />
+                    <Undo2 size={19} color={colors.text} />
                     <Text style={[styles.buttonText, { color: colors.text }]}>Registrar estorno</Text>
                   </TouchableOpacity>
                 </View>
@@ -889,7 +958,7 @@ export default function CardsScreen() {
 
             {selectedCard && (
               <View style={styles.itemsSection}>
-                <View style={[styles.betweenRow, { marginBottom: 10 }]}>
+                <View style={[styles.betweenRow, { marginBottom: 12 }]}>
                   <Text style={[styles.sectionTitle, { color: colors.text, marginBottom: 0 }]}>
                     Lançamentos ({activeInvoice?.items.length ?? 0})
                   </Text>
@@ -898,7 +967,7 @@ export default function CardsScreen() {
                     accessibilityLabel="Registrar nova compra no cartão"
                     style={[styles.newPurchaseButton, { backgroundColor: colors.primary }]}
                   >
-                    <Plus size={16} color="#FFFFFF" />
+                    <Plus size={17} color="#FFFFFF" />
                     <Text style={styles.newPurchaseText}>Nova compra</Text>
                   </TouchableOpacity>
                 </View>
@@ -906,7 +975,7 @@ export default function CardsScreen() {
                   <View
                     style={[styles.emptyItems, { backgroundColor: colors.card, borderColor: colors.border }]}
                   >
-                    <Receipt size={30} color={colors.textMuted} />
+                    <Receipt size={32} color={colors.textMuted} />
                     <Text style={[styles.mutedText, { color: colors.textMuted }]}>
                       Nenhum lançamento nesta fatura.
                     </Text>
@@ -920,7 +989,7 @@ export default function CardsScreen() {
                       <Pressable
                         key={item.id}
                         onPress={() => editItem(item)}
-                        onLongPress={() => deleteItem(item)}
+                        onLongPress={() => void deleteItem(item)}
                         accessibilityLabel={`Editar lançamento ${item.description}`}
                         style={[styles.itemRow, { backgroundColor: colors.card, borderColor: colors.border }]}
                       >
@@ -931,9 +1000,9 @@ export default function CardsScreen() {
                           ]}
                         >
                           {refund ? (
-                            <Undo2 size={18} color="#10B981" />
+                            <Undo2 size={20} color="#10B981" />
                           ) : (
-                            <ShoppingBag size={18} color={accent} />
+                            <ShoppingBag size={20} color={accent} />
                           )}
                         </View>
                         <View style={{ flex: 1 }}>
@@ -949,18 +1018,18 @@ export default function CardsScreen() {
                           </Text>
                         </View>
                         <View style={{ alignItems: 'flex-end' }}>
-                          <Text style={{ color: refund ? '#10B981' : colors.text, fontWeight: '700' }}>
+                          <Text style={{ color: refund ? '#10B981' : colors.text, fontWeight: '700', fontSize: 15 }}>
                             {refund ? '- ' : ''}
                             {formatCurrency(amount)}
                           </Text>
                           {activeInvoice.status !== 'paid' && (
                             <TouchableOpacity
-                              onPress={() => deleteItem(item)}
+                              onPress={() => void deleteItem(item)}
                               hitSlop={8}
                               accessibilityLabel={`Excluir lançamento ${item.description}`}
-                              style={{ marginTop: 5 }}
+                              style={{ marginTop: 6 }}
                             >
-                              <Trash2 size={15} color={colors.textMuted} />
+                              <Trash2 size={16} color={colors.textMuted} />
                             </TouchableOpacity>
                           )}
                         </View>
@@ -1049,7 +1118,7 @@ export default function CardsScreen() {
                       },
                     ]}
                   >
-                    <Text style={{ color: active ? '#FFFFFF' : colors.text, fontWeight: '600' }}>
+                    <Text style={{ color: active ? '#FFFFFF' : colors.text, fontWeight: '600', fontSize: 14 }}>
                       {account.name}
                     </Text>
                   </TouchableOpacity>
@@ -1060,23 +1129,26 @@ export default function CardsScreen() {
         )}
         <Text style={[styles.inputLabel, { color: colors.textMuted }]}>Cor do cartão</Text>
         <View style={styles.colorsRow}>
-          {CARD_COLORS.map((color) => (
-            <TouchableOpacity
-              key={color}
-              onPress={() => setCardForm((form) => ({ ...form, color }))}
-              accessibilityLabel={`Selecionar cor ${color}`}
-              style={[
-                styles.colorDot,
-                {
-                  backgroundColor: color,
-                  borderWidth: cardForm.color === color ? 3 : 0,
-                  borderColor: '#FFFFFF',
-                },
-              ]}
-            >
-              {cardForm.color === color && <Check size={17} color="#FFFFFF" />}
-            </TouchableOpacity>
-          ))}
+          {ENTITY_COLOR_PALETTE.map((color) => {
+            const selected = cardForm.color.toLowerCase() === color.toLowerCase();
+            return (
+              <TouchableOpacity
+                key={color}
+                onPress={() => setCardForm((form) => ({ ...form, color }))}
+                accessibilityLabel={`Selecionar cor ${color}`}
+                style={[
+                  styles.colorDot,
+                  {
+                    backgroundColor: color,
+                    borderWidth: selected ? 3 : 0,
+                    borderColor: colors.text,
+                  },
+                ]}
+              >
+                {selected && <Check size={18} color="#FFFFFF" />}
+              </TouchableOpacity>
+            );
+          })}
         </View>
         <TouchableOpacity
           onPress={saveCard}
@@ -1099,7 +1171,7 @@ export default function CardsScreen() {
         backgroundColor={colors.card}
         textColor={colors.text}
       >
-        <Text style={[styles.mutedText, { color: colors.textMuted }]}>
+        <Text style={[styles.mutedText, { color: colors.textMuted, textAlign: 'left' }]}>
           Saldo restante: {formatCurrency(activeInvoiceRemaining)}
         </Text>
         <Text style={[styles.inputLabel, { color: colors.textMuted }]}>Valor a pagar (R$)</Text>
@@ -1131,7 +1203,7 @@ export default function CardsScreen() {
                   },
                 ]}
               >
-                <Text style={{ color: active ? '#FFFFFF' : colors.text, fontWeight: '600' }}>
+                <Text style={{ color: active ? '#FFFFFF' : colors.text, fontWeight: '600', fontSize: 14 }}>
                   {account.name}
                 </Text>
               </TouchableOpacity>
@@ -1222,32 +1294,31 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
+    paddingHorizontal: 20,
+    paddingVertical: 14,
   },
-  headerTitle: { fontSize: 18, fontWeight: '700' },
-  iconButton: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center' },
-  scrollContent: { paddingBottom: 32 },
-  emptyCard: { margin: 16, padding: 26, borderRadius: 16, borderWidth: 1, alignItems: 'center' },
-  emptyTitle: { fontSize: 18, fontWeight: '700', marginTop: 12, marginBottom: 6 },
-  mutedText: { fontSize: 13, lineHeight: 19, textAlign: 'center' },
+  headerTitle: { fontSize: 22, fontWeight: '800' },
+  iconButton: { width: 46, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center' },
+  scrollContent: { paddingBottom: 36 },
+  emptyCard: { margin: 20, padding: 28, borderRadius: 20, borderWidth: 1, alignItems: 'center' },
+  emptyTitle: { fontSize: 19, fontWeight: '700', marginTop: 14, marginBottom: 6 },
+  mutedText: { fontSize: 14, lineHeight: 20, textAlign: 'center' },
   primaryButton: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    paddingHorizontal: 20,
-    paddingVertical: 12,
-    borderRadius: 12,
+    paddingHorizontal: 22,
+    paddingVertical: 14,
+    borderRadius: 14,
     marginTop: 18,
   },
-  buttonText: { color: '#FFFFFF', fontWeight: '700', fontSize: 14 },
-  cardsRow: { paddingHorizontal: 16, paddingTop: 16, paddingBottom: 8, gap: 12 },
+  buttonText: { color: '#FFFFFF', fontWeight: '700', fontSize: 15 },
+  cardsRow: { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 8, gap: 12 },
   creditCard: {
-    width: 280,
-    height: 156,
-    borderRadius: 18,
-    padding: 17,
+    width: 288,
+    height: 164,
+    borderRadius: 20,
+    padding: 18,
     justifyContent: 'space-between',
     ...Platform.select({
       ios: { shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.2, shadowRadius: 8 },
@@ -1256,73 +1327,74 @@ const styles = StyleSheet.create({
   },
   cardTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   cardNameRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 },
-  cardName: { color: '#FFFFFF', fontSize: 16, fontWeight: '700', flex: 1 },
-  actionsRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginLeft: 8 },
+  cardName: { color: '#FFFFFF', fontSize: 17, fontWeight: '700', flex: 1 },
+  actionsRow: { flexDirection: 'row', alignItems: 'center', gap: 14, marginLeft: 8 },
   cardBottom: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' },
-  cardLabel: { color: 'rgba(255,255,255,0.85)', fontSize: 12, marginTop: 3 },
-  cardLimit: { color: '#FFFFFF', fontSize: 20, fontWeight: '800', marginTop: 2 },
-  panel: { marginHorizontal: 16, marginTop: 12, padding: 16, borderRadius: 15, borderWidth: 1 },
+  cardLabel: { color: 'rgba(255,255,255,0.88)', fontSize: 13, marginTop: 3 },
+  cardLimit: { color: '#FFFFFF', fontSize: 22, fontWeight: '800', marginTop: 2 },
+  panel: { marginHorizontal: 20, marginTop: 12, padding: 18, borderRadius: 18, borderWidth: 1 },
   betweenRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  smallLabel: { fontSize: 12 },
-  metric: { fontSize: 16, fontWeight: '700', marginTop: 3 },
-  progressTrack: { height: 8, borderRadius: 4, overflow: 'hidden', marginTop: 12 },
-  progressFill: { height: '100%', borderRadius: 4 },
-  monthsRow: { paddingHorizontal: 16, paddingVertical: 14, gap: 8 },
-  monthChip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, borderWidth: 1 },
-  invoiceAmount: { fontSize: 26, fontWeight: '800', marginTop: 4 },
-  statusBadge: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 12 },
-  paidInfo: { marginTop: 12, padding: 10, borderRadius: 10, borderWidth: 1 },
-  actionButtons: { flexDirection: 'row', gap: 9, marginTop: 14 },
+  smallLabel: { fontSize: 13 },
+  metric: { fontSize: 18, fontWeight: '800', marginTop: 3 },
+  progressTrack: { height: 9, borderRadius: 5, overflow: 'hidden', marginTop: 12 },
+  progressFill: { height: '100%', borderRadius: 5 },
+  monthsRow: { paddingHorizontal: 20, paddingVertical: 14, gap: 8 },
+  monthChip: { paddingHorizontal: 16, paddingVertical: 10, borderRadius: 22, borderWidth: 1 },
+  invoiceAmount: { fontSize: 28, fontWeight: '800', marginTop: 4 },
+  statusBadge: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 14 },
+  paidInfo: { marginTop: 12, padding: 12, borderRadius: 12, borderWidth: 1 },
+  actionButtons: { flexDirection: 'row', gap: 10, marginTop: 16 },
   actionButton: {
     flex: 1,
-    minHeight: 42,
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 10,
-    borderRadius: 11,
+    paddingHorizontal: 10,
+    paddingVertical: 12,
+    borderRadius: 13,
   },
-  itemsSection: { marginTop: 18, paddingHorizontal: 16 },
-  sectionTitle: { fontSize: 16, fontWeight: '700', marginBottom: 10 },
+  itemsSection: { marginTop: 18, paddingHorizontal: 20 },
+  sectionTitle: { fontSize: 17, fontWeight: '700', marginBottom: 10 },
   newPurchaseButton: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 18,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 20,
   },
-  newPurchaseText: { color: '#FFFFFF', fontWeight: '700', fontSize: 12 },
-  emptyItems: { padding: 22, borderRadius: 14, borderWidth: 1, alignItems: 'center', gap: 8 },
+  newPurchaseText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
+  emptyItems: { padding: 24, borderRadius: 16, borderWidth: 1, alignItems: 'center', gap: 8 },
   itemRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 13,
-    borderRadius: 13,
+    padding: 15,
+    borderRadius: 16,
     borderWidth: 1,
-    marginBottom: 9,
-    gap: 11,
+    marginBottom: 10,
+    gap: 12,
   },
-  itemIcon: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
-  itemDescription: { fontSize: 14, fontWeight: '600', marginBottom: 4 },
-  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
-  modal: { borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, maxHeight: '90%' },
+  itemIcon: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
+  itemDescription: { fontSize: 15, fontWeight: '600', marginBottom: 4 },
+  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end' },
+  modal: { borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 20, maxHeight: '90%' },
   modalHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 },
-  modalTitle: { fontSize: 18, fontWeight: '700' },
-  inputLabel: { fontSize: 13, fontWeight: '600', marginTop: 12, marginBottom: 6 },
-  input: { borderWidth: 1, borderRadius: 11, paddingHorizontal: 13, paddingVertical: 11, fontSize: 15 },
+  modalTitle: { fontSize: 20, fontWeight: '800' },
+  inputLabel: { fontSize: 14, fontWeight: '600', marginTop: 12, marginBottom: 6 },
+  input: { borderWidth: 1, borderRadius: 13, paddingHorizontal: 14, paddingVertical: 13, fontSize: 16 },
   twoColumns: { flexDirection: 'row', gap: 12 },
   chipsRow: { flexDirection: 'row', gap: 8, paddingVertical: 5 },
-  accountChip: { paddingHorizontal: 13, paddingVertical: 9, borderRadius: 11, borderWidth: 1 },
-  colorsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 5 },
-  colorDot: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  accountChip: { paddingHorizontal: 14, paddingVertical: 10, borderRadius: 13, borderWidth: 1 },
+  colorsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 6 },
+  colorDot: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center' },
   submitButton: {
-    marginTop: 20,
-    marginBottom: 8,
-    paddingVertical: 14,
-    borderRadius: 13,
+    marginTop: 22,
+    marginBottom: 10,
+    minHeight: 52,
+    paddingVertical: 15,
+    borderRadius: 15,
     alignItems: 'center',
     justifyContent: 'center',
   },

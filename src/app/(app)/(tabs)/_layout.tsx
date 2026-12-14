@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Alert, BackHandler, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { BackHandler, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Tabs, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import Animated, {
+  Easing,
   FadeIn,
+  FadeInDown,
   FadeOut,
+  FadeOutDown,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
@@ -21,14 +24,28 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react-native';
+import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
 import { useTransactionModal } from '@/components/transactions/TransactionModalProvider';
 import { getCreditCardsByUser } from '@/services/supabaseRepository';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 
+/** Tons suavizados e equilibrados para os atalhos do menu rápido. */
+const QUICK_ACTION_COLORS = {
+  income: '#3D9A8B',
+  card: '#4A9BB5',
+  expense: '#D4605E',
+  transfer: '#7A6FB0',
+} as const;
+
+const QUICK_MENU_BACKDROP = 'rgba(0, 0, 0, 0.75)';
+const QUICK_ACTION_WIDTH = 104;
+
 export default function AppGroupLayout() {
   const { colors } = useAppTheme();
   const { user } = useAuth();
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const { openTransactionModal: openSharedTransactionModal } = useTransactionModal();
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -38,15 +55,17 @@ export default function AppGroupLayout() {
   const closeIconRotation = useSharedValue(0);
 
   const tabBarBottomPadding = Math.max(insets.bottom, 8);
-  const tabBarHeight = 60 + tabBarBottomPadding;
+  const tabBarHeight = 66 + tabBarBottomPadding;
   const closeIconStyle = useAnimatedStyle(() => ({
     transform: [{ rotate: `${closeIconRotation.value}deg` }],
   }));
 
   useEffect(() => {
-    // Reanimated shared values are intentionally mutated to drive UI-thread animations.
     // eslint-disable-next-line react-hooks/immutability
-    closeIconRotation.value = withTiming(quickMenuVisible ? 135 : 0, { duration: 220 });
+    closeIconRotation.value = withTiming(quickMenuVisible ? 135 : 0, {
+      duration: 260,
+      easing: Easing.out(Easing.cubic),
+    });
   }, [closeIconRotation, quickMenuVisible]);
 
   useEffect(() => {
@@ -86,33 +105,41 @@ export default function AppGroupLayout() {
     if (checkingCards) return;
     setQuickMenuVisible(false);
     if (!user?.id) {
-      Alert.alert('Sessão indisponível', 'Entre novamente para criar um lançamento.');
+      showToast({
+        type: 'error',
+        title: 'Sessão indisponível',
+        message: 'Entre novamente para criar um lançamento.',
+      });
       return;
     }
     setCheckingCards(true);
     try {
       const cards = await getCreditCardsByUser(user.id);
       if (cards.length === 0) {
-        Alert.alert(
-          'Nenhum cartão cadastrado',
-          'Cadastre um cartão para lançar uma despesa no crédito.',
-          [
-            { text: 'Agora não', style: 'cancel' },
-            { text: 'Cadastrar cartão', onPress: () => router.push('/(app)/cards') },
-          ]
-        );
+        const shouldCreate = await confirm({
+          title: 'Nenhum cartão cadastrado',
+          message: 'Cadastre um cartão para lançar uma despesa no crédito.',
+          confirmText: 'Cadastrar cartão',
+          cancelText: 'Agora não',
+        });
+        if (shouldCreate) {
+          router.push('/(app)/cards');
+        }
         return;
       }
       openTransactionModal('card_expense');
     } catch (error) {
-      Alert.alert(
-        'Não foi possível verificar os cartões',
-        error instanceof Error ? error.message : 'Tente novamente.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível verificar os cartões',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     } finally {
       setCheckingCards(false);
     }
   }
+
+  const halfActionWidth = QUICK_ACTION_WIDTH / 2;
 
   return (
     <View className="flex-1">
@@ -122,7 +149,7 @@ export default function AppGroupLayout() {
           tabBarActiveTintColor: colors.primary,
           tabBarInactiveTintColor: colors.textMuted,
           tabBarLabelStyle: {
-            fontSize: 11,
+            fontSize: 12,
             fontWeight: '600',
             marginTop: 2,
           },
@@ -131,7 +158,7 @@ export default function AppGroupLayout() {
             borderTopColor: colors.border,
             borderTopWidth: 1,
             height: tabBarHeight,
-            paddingTop: 6,
+            paddingTop: 8,
             paddingBottom: tabBarBottomPadding,
             elevation: 8,
           },
@@ -141,14 +168,14 @@ export default function AppGroupLayout() {
           name="index"
           options={{
             title: 'Principal',
-            tabBarIcon: ({ color, size }) => <Home size={size - 2} color={color} />,
+            tabBarIcon: ({ color, size }) => <Home size={size} color={color} />,
           }}
         />
         <Tabs.Screen
           name="transactions"
           options={{
             title: 'Transações',
-            tabBarIcon: ({ color, size }) => <Receipt size={size - 2} color={color} />,
+            tabBarIcon: ({ color, size }) => <Receipt size={size} color={color} />,
           }}
         />
         <Tabs.Screen
@@ -160,18 +187,18 @@ export default function AppGroupLayout() {
                 <Pressable
                   onPress={toggleQuickMenu}
                   accessibilityLabel="Novo lançamento"
-                  className="-mt-7 h-16 w-16 items-center justify-center rounded-full bg-primary shadow-lg active:scale-95"
+                  className="-mt-8 h-[68px] w-[68px] items-center justify-center rounded-full bg-primary shadow-lg active:scale-95"
                   style={{
                     shadowColor: colors.primary,
                     shadowOffset: { width: 0, height: 4 },
-                    shadowOpacity: 0.35,
+                    shadowOpacity: 0.3,
                     shadowRadius: 8,
                     elevation: 6,
                     zIndex: 50,
                   }}
                 >
                   <Animated.View style={closeIconStyle}>
-                    <Plus size={30} color="#FFFFFF" strokeWidth={2.6} />
+                    <Plus size={32} color="#FFFFFF" strokeWidth={2.6} />
                   </Animated.View>
                 </Pressable>
               </View>
@@ -188,14 +215,14 @@ export default function AppGroupLayout() {
           name="planning"
           options={{
             title: 'Planejamento',
-            tabBarIcon: ({ color, size }) => <CalendarDays size={size - 2} color={color} />,
+            tabBarIcon: ({ color, size }) => <CalendarDays size={size} color={color} />,
           }}
         />
         <Tabs.Screen
           name="more"
           options={{
             title: 'Mais',
-            tabBarIcon: ({ color, size }) => <LayoutGrid size={size - 2} color={color} />,
+            tabBarIcon: ({ color, size }) => <LayoutGrid size={size} color={color} />,
           }}
         />
       </Tabs>
@@ -207,9 +234,9 @@ export default function AppGroupLayout() {
         {quickMenuVisible ? (
           <>
             <Animated.View
-              entering={FadeIn.duration(180)}
-              exiting={FadeOut.duration(150)}
-              style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.45)' }]}
+              entering={FadeIn.duration(240).easing(Easing.out(Easing.cubic))}
+              exiting={FadeOut.duration(180).easing(Easing.in(Easing.cubic))}
+              style={[StyleSheet.absoluteFill, { backgroundColor: QUICK_MENU_BACKDROP }]}
             >
               <Pressable
                 onPress={() => setQuickMenuVisible(false)}
@@ -219,48 +246,47 @@ export default function AppGroupLayout() {
             </Animated.View>
             <QuickAction
               label="Receita"
-              color={colors.income}
+              color={QUICK_ACTION_COLORS.income}
               onPress={() => openTransactionModal('income')}
-              left={screenWidth * 0.14 - 42}
-              bottom={tabBarHeight + 18}
+              left={screenWidth * 0.17 - halfActionWidth}
+              bottom={tabBarHeight + 20}
               delay={0}
             >
-              <TrendingUp size={23} color="#FFFFFF" />
+              <TrendingUp size={26} color="#FFFFFF" />
             </QuickAction>
             <QuickAction
               label="Cartão"
-              color="#06B6D4"
-              onPress={handleCardExpense}
-              left={screenWidth * 0.37 - 42}
-              bottom={tabBarHeight + 64}
-              delay={35}
+              color={QUICK_ACTION_COLORS.card}
+              onPress={() => void handleCardExpense()}
+              left={screenWidth * 0.39 - halfActionWidth}
+              bottom={tabBarHeight + 78}
+              delay={40}
             >
-              <CreditCard size={22} color="#FFFFFF" />
+              <CreditCard size={25} color="#FFFFFF" />
             </QuickAction>
             <QuickAction
               label="Despesa"
-              color={colors.expense}
+              color={QUICK_ACTION_COLORS.expense}
               onPress={() => openTransactionModal('expense')}
-              left={screenWidth * 0.63 - 42}
-              bottom={tabBarHeight + 64}
-              delay={70}
+              left={screenWidth * 0.61 - halfActionWidth}
+              bottom={tabBarHeight + 78}
+              delay={80}
             >
-              <TrendingDown size={23} color="#FFFFFF" />
+              <TrendingDown size={26} color="#FFFFFF" />
             </QuickAction>
             <QuickAction
               label="Transferência"
-              color={colors.primary}
+              color={QUICK_ACTION_COLORS.transfer}
               onPress={() => openTransactionModal('transfer')}
-              left={screenWidth * 0.86 - 42}
-              bottom={tabBarHeight + 18}
-              delay={105}
+              left={screenWidth * 0.83 - halfActionWidth}
+              bottom={tabBarHeight + 20}
+              delay={120}
             >
-              <ArrowLeftRight size={22} color="#FFFFFF" />
+              <ArrowLeftRight size={25} color="#FFFFFF" />
             </QuickAction>
           </>
         ) : null}
       </View>
-
     </View>
   );
 }
@@ -284,10 +310,10 @@ function QuickAction({
 }) {
   return (
     <Animated.View
-      entering={FadeIn.duration(180).delay(delay)}
-      exiting={FadeOut.duration(100)}
-      className="absolute w-[84px] items-center"
-      style={{ left, bottom, zIndex: 50, elevation: 50 }}
+      entering={FadeInDown.delay(delay).springify().damping(26).stiffness(170).mass(1)}
+      exiting={FadeOutDown.duration(140).easing(Easing.in(Easing.cubic))}
+      className="absolute items-center"
+      style={{ width: QUICK_ACTION_WIDTH, left, bottom, zIndex: 50, elevation: 50 }}
     >
       <Pressable
         onPress={onPress}
@@ -296,13 +322,14 @@ function QuickAction({
         className="w-full items-center active:scale-95"
       >
         <View
-          className="h-16 w-16 items-center justify-center rounded-full shadow-lg"
+          className="h-[68px] w-[68px] items-center justify-center rounded-full shadow-lg"
           style={{ backgroundColor: color, elevation: 8 }}
         >
           {children}
         </View>
         <Text
-          className="mt-2 rounded-full bg-slate-900/85 px-2.5 py-0.5 text-center text-xs font-bold text-white"
+          className="mt-2.5 rounded-full px-3 py-1 text-center text-[13px] font-bold text-white"
+          style={{ backgroundColor: 'rgba(255,255,255,0.14)' }}
           numberOfLines={1}
         >
           {label}

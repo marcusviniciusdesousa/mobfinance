@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import {
-  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -26,6 +25,7 @@ import {
   CalculatorAmountField,
   CalculatorScrollView,
 } from '@/components/common/CustomCalculatorKeyboard';
+import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
 import {
   ArrowLeft,
   CalendarDays,
@@ -50,7 +50,7 @@ import {
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type { Account, Goal } from '@/types/database';
-import { getCategoryIcon } from '@/constants/categoryIcons';
+import { ENTITY_COLOR_PALETTE, getCategoryIcon } from '@/constants/categoryIcons';
 import {
   numberToCurrencyMaskBRL,
   parseCurrencyMaskBRL,
@@ -73,7 +73,7 @@ type GoalPreset = {
 };
 
 const GOAL_PRESETS: GoalPreset[] = [
-  { name: 'Objetivo personalizado', icon: 'DollarSign', color: '#5E35B1' },
+  { name: 'Objetivo personalizado', icon: 'DollarSign', color: ENTITY_COLOR_PALETTE[0] },
   { name: 'Fundo de emergência', icon: 'PiggyBank', color: '#008F65' },
   { name: 'Carro novo', icon: 'Car', color: '#1565C0' },
   { name: 'Casa nova', icon: 'Home', color: '#7E57C2' },
@@ -81,17 +81,6 @@ const GOAL_PRESETS: GoalPreset[] = [
   { name: 'Viagem de férias', icon: 'Plane', color: '#00897B' },
   { name: 'Despesas médicas', icon: 'HeartPulse', color: '#C62828' },
   { name: 'Pagar uma dívida', icon: 'CreditCard', color: '#6D4C41' },
-];
-
-const GOAL_COLORS = [
-  '#5E35B1',
-  '#008F65',
-  '#1565C0',
-  '#D84315',
-  '#00897B',
-  '#C62828',
-  '#6D4C41',
-  '#AD1457',
 ];
 
 const GOAL_ICONS = [
@@ -152,6 +141,7 @@ export default function GoalsScreen() {
   const { user } = useAuth();
   const userId = user?.id;
   const { colors } = useAppTheme();
+  const { showToast } = useToast();
   const {
     goalId: goalIdParam,
     initialAction: initialActionParam,
@@ -191,16 +181,21 @@ export default function GoalsScreen() {
         setGoals(await getGoalsByUser(userId));
         hasLoadedRef.current = true;
       } catch (error) {
-        setLoadError(
-          error instanceof Error ? error.message : 'Não foi possível carregar os objetivos.'
-        );
+        const message =
+          error instanceof Error ? error.message : 'Não foi possível carregar os objetivos.';
+        setLoadError(message);
         setGoals([]);
+        showToast({
+          type: 'error',
+          title: 'Erro ao carregar objetivos',
+          message,
+        });
       } finally {
         setIsLoading(false);
         setRefreshing(false);
       }
     },
-    [userId]
+    [showToast, userId]
   );
 
   useFocusEffect(
@@ -248,32 +243,51 @@ export default function GoalsScreen() {
     void loadGoals('silent');
   };
 
+  const cardSurfaceStyle = {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+  } as const;
+
   return (
-    <SafeAreaView className="flex-1 bg-background-light dark:bg-background-dark" edges={[]}>
+    <SafeAreaView
+      className="flex-1"
+      style={{ backgroundColor: colors.background }}
+      edges={[]}
+    >
+      {/* Cabeçalho integrado ao fundo neutro (estilo Mobills) */}
       <View
-        className="bg-primary px-5 pb-4"
-        style={{ paddingTop: Math.max(insets.top, 20) + 10 }}
+        className="px-5 pb-3"
+        style={{
+          paddingTop: Math.max(insets.top, 20) + 10,
+          backgroundColor: colors.background,
+        }}
       >
         <View className="flex-row items-center justify-between">
           <Pressable
             onPress={() => router.back()}
             accessibilityRole="button"
             accessibilityLabel="Voltar"
-            className="h-10 w-10 items-center justify-center rounded-full bg-white/15"
+            className="h-12 w-12 items-center justify-center rounded-full active:opacity-70"
+            style={cardSurfaceStyle}
           >
-            <ArrowLeft size={21} color="#FFFFFF" />
+            <ArrowLeft size={22} color={colors.text} />
           </Pressable>
-          <Text className="text-xl font-extrabold text-white">Objetivos</Text>
+          <Text className="text-2xl font-extrabold" style={{ color: colors.text }}>
+            Objetivos
+          </Text>
           <Pressable
             onPress={() => setSheet({ kind: 'create' })}
             accessibilityRole="button"
             accessibilityLabel="Criar objetivo"
-            className="h-10 w-10 items-center justify-center rounded-full bg-white/15"
+            className="h-12 w-12 items-center justify-center rounded-full active:opacity-80"
+            style={{ backgroundColor: colors.primary }}
           >
-            <Plus size={23} color="#FFFFFF" />
+            <Plus size={24} color="#FFFFFF" />
           </Pressable>
         </View>
-        <View className="mt-4 flex-row rounded-xl bg-black/10 p-1">
+
+        <View className="mt-4 flex-row rounded-2xl p-1" style={cardSurfaceStyle}>
           {([
             { id: 'active', label: 'EM ANDAMENTO' },
             { id: 'completed', label: 'CONCLUÍDOS' },
@@ -285,10 +299,12 @@ export default function GoalsScreen() {
                 onPress={() => setFilter(id)}
                 accessibilityRole="tab"
                 accessibilityState={{ selected }}
-                className={`flex-1 items-center rounded-lg px-2 py-2.5 ${selected ? 'bg-white' : ''}`}
+                className="min-h-[42px] flex-1 items-center justify-center rounded-xl px-2 py-2.5"
+                style={selected ? { backgroundColor: colors.primary } : undefined}
               >
                 <Text
-                  className={`text-[11px] font-extrabold tracking-wide ${selected ? 'text-primary' : 'text-white/80'}`}
+                  className="text-xs font-extrabold tracking-wide"
+                  style={{ color: selected ? '#FFFFFF' : colors.textMuted }}
                 >
                   {label}
                 </Text>
@@ -300,7 +316,7 @@ export default function GoalsScreen() {
 
       <ScrollView
         className="flex-1"
-        contentContainerStyle={{ padding: 18, paddingBottom: 32, flexGrow: 1 }}
+        contentContainerStyle={{ padding: 20, paddingBottom: 36, flexGrow: 1 }}
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
@@ -313,42 +329,61 @@ export default function GoalsScreen() {
       >
         {isLoading ? (
           <View className="flex-1 items-center justify-center">
-            <Text className="text-sm text-slate-500 dark:text-slate-400">Carregando objetivos...</Text>
+            <Text className="text-base" style={{ color: colors.textMuted }}>
+              Carregando objetivos...
+            </Text>
           </View>
         ) : loadError ? (
-          <View className="flex-1 items-center justify-center rounded-3xl bg-card-light p-6 dark:bg-card-dark">
-            <Text className="text-center text-sm text-red-600">{loadError}</Text>
+          <View
+            className="flex-1 items-center justify-center rounded-3xl p-6"
+            style={cardSurfaceStyle}
+          >
+            <Text className="text-center text-base text-expense">{loadError}</Text>
             <Pressable
               onPress={() => void loadGoals('initial')}
-              className="mt-4 rounded-xl bg-primary px-5 py-3"
+              className="mt-4 min-h-[46px] items-center justify-center rounded-xl bg-primary px-5 py-3"
             >
               <Text className="text-sm font-bold text-white">Tentar novamente</Text>
             </Pressable>
           </View>
         ) : visibleGoals.length ? (
-          <View className="gap-3">
+          <View className="gap-3.5">
             {visibleGoals.map((goal) => (
               <GoalCard
                 key={goal.id}
                 goal={goal}
                 onPress={() => setSheet({ kind: 'detail', goalId: goal.id })}
-                mutedColor={colors.textMuted}
+                colors={colors}
               />
             ))}
           </View>
         ) : (
-          <View className="flex-1 items-center justify-center rounded-3xl bg-card-light px-7 py-10 dark:bg-card-dark">
-            <View className="mb-4 h-16 w-16 items-center justify-center rounded-full bg-primary/10">
+          <View
+            className="flex-1 items-center justify-center rounded-3xl px-7 py-10"
+            style={cardSurfaceStyle}
+          >
+            <View
+              className="mb-4 h-16 w-16 items-center justify-center rounded-full"
+              style={{ backgroundColor: colors.primarySoft }}
+            >
               {filter === 'completed' ? (
                 <Check size={30} color={colors.primary} />
               ) : (
                 <Target size={30} color={colors.primary} />
               )}
             </View>
-            <Text className="text-center text-lg font-extrabold text-slate-900 dark:text-slate-100">
-              {filter === 'completed' ? 'Nenhum objetivo concluído' : 'Dê um propósito ao seu dinheiro'}
+            <Text
+              className="text-center text-xl font-extrabold"
+              style={{ color: colors.text }}
+            >
+              {filter === 'completed'
+                ? 'Nenhum objetivo concluído'
+                : 'Dê um propósito ao seu dinheiro'}
             </Text>
-            <Text className="mt-2 text-center text-sm leading-5 text-slate-500 dark:text-slate-400">
+            <Text
+              className="mt-2 text-center text-base leading-6"
+              style={{ color: colors.textMuted }}
+            >
               {filter === 'completed'
                 ? 'Quando alcançar uma meta, ela aparecerá nesta lista.'
                 : 'Crie um objetivo e acompanhe cada passo até alcançá-lo.'}
@@ -356,9 +391,11 @@ export default function GoalsScreen() {
             {filter === 'active' && (
               <Pressable
                 onPress={() => setSheet({ kind: 'create' })}
-                className="mt-5 rounded-xl bg-primary px-5 py-3"
+                className="mt-6 min-h-[48px] items-center justify-center rounded-2xl bg-primary px-6 py-3.5"
               >
-                <Text className="text-sm font-extrabold text-white">CRIAR OBJETIVO</Text>
+                <Text className="text-sm font-extrabold tracking-wide text-white">
+                  CRIAR OBJETIVO
+                </Text>
               </Pressable>
             )}
           </View>
@@ -382,8 +419,8 @@ export default function GoalsScreen() {
             className="absolute inset-0"
           />
           <View
-            style={{ height: '88%', maxHeight: '90%' }}
-            className="overflow-hidden rounded-t-[28px] bg-card-light dark:bg-card-dark"
+            style={{ height: '88%', maxHeight: '90%', backgroundColor: colors.card }}
+            className="overflow-hidden rounded-t-[28px]"
           >
             <SafeAreaView className="flex-1" edges={['bottom']}>
               {sheet?.kind === 'create' ? (
@@ -416,11 +453,11 @@ export default function GoalsScreen() {
 function GoalCard({
   goal,
   onPress,
-  mutedColor,
+  colors,
 }: {
   goal: Goal;
   onPress: () => void;
-  mutedColor: string;
+  colors: ReturnType<typeof useAppTheme>['colors'];
 }) {
   const Icon = getCategoryIcon(goal.icon);
   const progress = getProgress(goal);
@@ -440,50 +477,63 @@ function GoalCard({
       <Pressable
         onPress={onPress}
         accessibilityRole="button"
-        className="rounded-3xl bg-card-light p-4 active:opacity-80 dark:bg-card-dark"
+        className="rounded-3xl p-4.5 active:opacity-80"
+        style={{
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.card,
+        }}
       >
         <View className="flex-row items-center">
           <View
             style={{ backgroundColor: `${goal.color}20` }}
-            className="mr-3 h-12 w-12 items-center justify-center rounded-full"
+            className="mr-3.5 h-13 w-13 items-center justify-center rounded-full"
           >
-            {React.createElement(Icon, { size: 22, color: goal.color })}
+            {React.createElement(Icon, { size: 24, color: goal.color })}
           </View>
-          <View className="flex-1">
-            <Text numberOfLines={1} className="text-base font-extrabold text-slate-900 dark:text-slate-100">
+          <View className="flex-1 pr-2">
+            <Text
+              numberOfLines={1}
+              className="text-base font-extrabold"
+              style={{ color: colors.text }}
+            >
               {goal.name}
             </Text>
-            <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            <Text className="mt-1 text-sm" style={{ color: colors.textMuted }}>
               {formatCurrency(goal.current_amount)} guardados
             </Text>
           </View>
           <View className="items-end">
-            <Text className="text-sm font-extrabold" style={{ color: goal.color }}>
+            <Text className="text-base font-extrabold" style={{ color: goal.color }}>
               {Math.round(progress)}%
             </Text>
             {deadlineStatus && (
               <Text
-                className={`mt-1 text-[10px] font-bold ${isExpired ? 'text-red-500' : 'text-slate-500 dark:text-slate-400'}`}
+                className={`mt-1 text-xs font-bold ${isExpired ? 'text-expense' : ''}`}
+                style={!isExpired ? { color: colors.textMuted } : undefined}
               >
                 {deadlineStatus.label}
               </Text>
             )}
           </View>
-          <ChevronRight size={17} color={mutedColor} style={{ marginLeft: 6 }} />
+          <ChevronRight size={19} color={colors.textMuted} style={{ marginLeft: 6 }} />
         </View>
 
-        <View className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
+        <View
+          className="mt-4 h-2.5 overflow-hidden rounded-full"
+          style={{ backgroundColor: colors.background }}
+        >
           <Animated.View
             style={[{ backgroundColor: goal.color }, progressStyle]}
             className="h-full rounded-full"
           />
         </View>
-        <View className="mt-2 flex-row justify-between">
-          <Text className="text-xs text-slate-500 dark:text-slate-400">
+        <View className="mt-2.5 flex-row justify-between">
+          <Text className="text-xs font-medium" style={{ color: colors.textMuted }}>
             {formatCurrency(goal.current_amount)} de {formatCurrency(goal.target_amount)}
           </Text>
           {goal.status === 'completed' && (
-            <Text className="text-xs font-bold text-emerald-600">Concluído</Text>
+            <Text className="text-xs font-bold text-income">Concluído</Text>
           )}
         </View>
       </Pressable>
@@ -506,9 +556,10 @@ function GoalFormContent({
   onClose: () => void;
   onSaved: (status?: Goal['status']) => void;
 }) {
+  const { showToast } = useToast();
   const [name, setName] = useState(goal?.name ?? '');
   const [icon, setIcon] = useState(goal?.icon ?? GOAL_PRESETS[0].icon);
-  const [color, setColor] = useState(goal?.color ?? GOAL_PRESETS[0].color);
+  const [color, setColor] = useState(goal?.color ?? ENTITY_COLOR_PALETTE[0]);
   const [targetAmount, setTargetAmount] = useState(
     numberToCurrencyMaskBRL(goal?.target_amount ?? 0)
   );
@@ -569,12 +620,17 @@ function GoalFormContent({
         });
         status = created.status;
       }
+      showToast({
+        type: 'success',
+        title: mode === 'edit' ? 'Objetivo atualizado' : 'Objetivo criado',
+      });
       onSaved(status);
     } catch (error) {
-      Alert.alert(
-        'Não foi possível salvar',
-        error instanceof Error ? error.message : 'Tente novamente.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível salvar',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     } finally {
       setIsSaving(false);
     }
@@ -582,31 +638,38 @@ function GoalFormContent({
 
   return (
     <>
-      <View className="flex-row items-center justify-between border-b border-slate-100 px-5 py-4 dark:border-slate-700">
+      <View
+        className="flex-row items-center justify-between px-5 py-4"
+        style={{ borderBottomWidth: 1, borderBottomColor: colors.border }}
+      >
         <View>
-          <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+          <Text className="text-xl font-extrabold" style={{ color: colors.text }}>
             {mode === 'create' ? 'Novo objetivo' : 'Editar objetivo'}
           </Text>
-          <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+          <Text className="mt-0.5 text-sm" style={{ color: colors.textMuted }}>
             {mode === 'create' ? 'Escolha uma sugestão ou personalize' : 'Atualize os dados da sua meta'}
           </Text>
         </View>
         <Pressable
           onPress={onClose}
           accessibilityLabel="Fechar"
-          className="h-9 w-9 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-700"
+          className="h-11 w-11 items-center justify-center rounded-full"
+          style={{ backgroundColor: colors.background }}
         >
-          <X size={19} color={colors.textMuted} />
+          <X size={20} color={colors.textMuted} />
         </Pressable>
       </View>
       <CalculatorScrollView
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ padding: 20, paddingBottom: 28 }}
+        contentContainerStyle={{ padding: 20, paddingBottom: 32 }}
         showsVerticalScrollIndicator={false}
       >
         {mode === 'create' && (
           <>
-            <Text className="mb-3 text-xs font-extrabold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+            <Text
+              className="mb-3 text-xs font-extrabold uppercase tracking-wide"
+              style={{ color: colors.textMuted }}
+            >
               Sugestões
             </Text>
             <View className="mb-5 flex-row flex-wrap gap-2">
@@ -621,14 +684,19 @@ function GoalFormContent({
                       setIcon(preset.icon);
                       setColor(preset.color);
                     }}
-                    className={`flex-row items-center rounded-full border px-3 py-2 ${selected ? 'border-primary bg-primary/10' : 'border-slate-200 dark:border-slate-600'}`}
+                    className="min-h-[40px] flex-row items-center rounded-full border px-3.5 py-2"
+                    style={{
+                      borderColor: selected ? colors.primary : colors.border,
+                      backgroundColor: selected ? colors.primarySoft : colors.background,
+                    }}
                   >
                     {React.createElement(PresetIcon, {
-                      size: 15,
+                      size: 16,
                       color: selected ? colors.primary : colors.textMuted,
                     })}
                     <Text
-                      className={`ml-1.5 text-xs font-semibold ${selected ? 'text-primary' : 'text-slate-600 dark:text-slate-300'}`}
+                      className="ml-1.5 text-sm font-semibold"
+                      style={{ color: selected ? colors.primary : colors.text }}
                     >
                       {preset.name}
                     </Text>
@@ -639,22 +707,27 @@ function GoalFormContent({
           </>
         )}
 
-        <FormLabel>Nome do objetivo</FormLabel>
+        <FormLabel colors={colors}>Nome do objetivo</FormLabel>
         <TextInput
           value={name}
           onChangeText={setName}
           placeholder="Ex.: Viagem de férias"
           placeholderTextColor={colors.textMuted}
           maxLength={70}
-          className="mb-4 rounded-2xl bg-slate-50 px-4 py-3.5 text-base text-slate-900 dark:bg-slate-800 dark:text-slate-100"
+          className="mb-4 h-13 rounded-2xl border px-4 text-base"
+          style={{
+            borderColor: colors.border,
+            backgroundColor: colors.background,
+            color: colors.text,
+          }}
         />
 
         <CalculatorAmountField
           label="Valor do objetivo"
           value={parseCurrencyMaskBRL(targetAmount)}
           onChangeValue={(value) => setTargetAmount(numberToCurrencyMaskBRL(value))}
-          className="mb-4 rounded-2xl bg-slate-50 px-4 py-3.5 dark:bg-slate-800"
-          valueClassName="text-lg font-bold text-slate-900 dark:text-slate-100"
+          className="mb-4 rounded-2xl border px-4 py-3.5"
+          valueClassName="text-xl font-bold text-slate-900 dark:text-slate-100"
         />
 
         {mode === 'create' && (
@@ -662,14 +735,17 @@ function GoalFormContent({
             label="Valor inicial guardado"
             value={parseCurrencyMaskBRL(initialAmount)}
             onChangeValue={(value) => setInitialAmount(numberToCurrencyMaskBRL(value))}
-            className="mb-4 rounded-2xl bg-slate-50 px-4 py-3.5 dark:bg-slate-800"
-            valueClassName="text-lg font-bold text-slate-900 dark:text-slate-100"
+            className="mb-4 rounded-2xl border px-4 py-3.5"
+            valueClassName="text-xl font-bold text-slate-900 dark:text-slate-100"
           />
         )}
 
-        <FormLabel>Prazo opcional</FormLabel>
-        <View className="mb-4 flex-row items-center rounded-2xl bg-slate-50 px-4 dark:bg-slate-800">
-          <CalendarDays size={18} color={colors.textMuted} />
+        <FormLabel colors={colors}>Prazo opcional</FormLabel>
+        <View
+          className="mb-4 flex-row items-center rounded-2xl border px-4"
+          style={{ borderColor: colors.border, backgroundColor: colors.background }}
+        >
+          <CalendarDays size={19} color={colors.textMuted} />
           <TextInput
             value={deadline}
             onChangeText={(value) => setDeadline(value.replace(/[^\d-]/g, '').slice(0, 10))}
@@ -677,17 +753,18 @@ function GoalFormContent({
             placeholderTextColor={colors.textMuted}
             keyboardType="numbers-and-punctuation"
             maxLength={10}
-            className="flex-1 px-3 py-3.5 text-base text-slate-900 dark:text-slate-100"
+            className="h-13 flex-1 px-3 text-base"
+            style={{ color: colors.text }}
           />
           {deadline.length > 0 && (
-            <Pressable onPress={() => setDeadline('')} accessibilityLabel="Limpar prazo">
-              <X size={17} color={colors.textMuted} />
+            <Pressable onPress={() => setDeadline('')} accessibilityLabel="Limpar prazo" className="p-2">
+              <X size={18} color={colors.textMuted} />
             </Pressable>
           )}
         </View>
 
-        <FormLabel>Ícone do objetivo</FormLabel>
-        <View className="mb-4 flex-row flex-wrap gap-2">
+        <FormLabel colors={colors}>Ícone do objetivo</FormLabel>
+        <View className="mb-4 flex-row flex-wrap gap-2.5">
           {iconOptions.map((iconName) => {
             const OptionIcon = getCategoryIcon(iconName);
             const selected = icon === iconName;
@@ -698,13 +775,15 @@ function GoalFormContent({
                 accessibilityRole="button"
                 accessibilityLabel={`Selecionar ícone ${iconName}`}
                 accessibilityState={{ selected }}
-                className={`h-12 w-12 items-center justify-center rounded-xl ${
-                  selected ? '' : 'bg-slate-50 dark:bg-slate-800'
-                }`}
-                style={selected ? { backgroundColor: color } : undefined}
+                className="h-12 w-12 items-center justify-center rounded-xl"
+                style={{
+                  backgroundColor: selected ? color : colors.background,
+                  borderWidth: selected ? 0 : 1,
+                  borderColor: colors.border,
+                }}
               >
                 {React.createElement(OptionIcon, {
-                  size: 20,
+                  size: 21,
                   color: selected ? '#FFFFFF' : colors.textMuted,
                 })}
               </Pressable>
@@ -712,30 +791,37 @@ function GoalFormContent({
           })}
         </View>
 
-        <FormLabel>Cor do objetivo</FormLabel>
+        <FormLabel colors={colors}>Cor do objetivo</FormLabel>
         <View className="mb-6 flex-row flex-wrap gap-3">
-          {GOAL_COLORS.map((itemColor) => (
-            <Pressable
-              key={itemColor}
-              onPress={() => setColor(itemColor)}
-              accessibilityRole="button"
-              accessibilityLabel={`Selecionar cor ${itemColor}`}
-              accessibilityState={{ selected: color === itemColor }}
-              style={{ backgroundColor: itemColor }}
-              className={`h-9 w-9 items-center justify-center rounded-full ${color === itemColor ? 'border-[3px] border-slate-300 dark:border-white' : ''}`}
-            >
-              {color === itemColor && <Check size={16} color="#FFFFFF" />}
-            </Pressable>
-          ))}
+          {ENTITY_COLOR_PALETTE.map((itemColor) => {
+            const selected = color.toLowerCase() === itemColor.toLowerCase();
+            return (
+              <Pressable
+                key={itemColor}
+                onPress={() => setColor(itemColor)}
+                accessibilityRole="button"
+                accessibilityLabel={`Selecionar cor ${itemColor}`}
+                accessibilityState={{ selected }}
+                style={{
+                  backgroundColor: itemColor,
+                  borderWidth: selected ? 3 : 0,
+                  borderColor: colors.text,
+                }}
+                className="h-11 w-11 items-center justify-center rounded-full"
+              >
+                {selected && <Check size={18} color="#FFFFFF" />}
+              </Pressable>
+            );
+          })}
         </View>
 
         <Pressable
           onPress={submit}
           disabled={isSaving}
           style={{ backgroundColor: colors.primary }}
-          className="items-center rounded-2xl py-4 active:opacity-80"
+          className="min-h-[54px] items-center justify-center rounded-2xl py-4 active:opacity-80"
         >
-          <Text className="text-sm font-extrabold tracking-wide text-white">
+          <Text className="text-base font-extrabold tracking-wide text-white">
             {isSaving ? 'SALVANDO...' : mode === 'create' ? 'CRIAR OBJETIVO' : 'SALVAR ALTERAÇÕES'}
           </Text>
         </Pressable>
@@ -761,6 +847,8 @@ function GoalDetailContent({
   onSaved: (status?: Goal['status']) => void;
   onDeleted: () => void;
 }) {
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const [mode, setMode] = useState<'detail' | 'edit' | 'adjust'>(initialMode);
   useEffect(() => {
     setMode(initialMode);
@@ -812,15 +900,27 @@ function GoalDetailContent({
     if (isSaving) return;
     const amount = parseCurrencyMaskBRL(adjustmentAmount);
     if (!(amount > 0)) {
-      Alert.alert('Valor inválido', 'Informe um valor maior que zero.');
+      showToast({
+        type: 'error',
+        title: 'Valor inválido',
+        message: 'Informe um valor maior que zero.',
+      });
       return;
     }
     if (movementMode === 'account' && accountsError) {
-      Alert.alert('Contas indisponíveis', accountsError);
+      showToast({
+        type: 'error',
+        title: 'Contas indisponíveis',
+        message: accountsError,
+      });
       return;
     }
     if (movementMode === 'account' && !accounts.some((account) => account.id === selectedAccountId)) {
-      Alert.alert('Conta obrigatória', 'Selecione uma conta para movimentar o valor.');
+      showToast({
+        type: 'error',
+        title: 'Conta obrigatória',
+        message: 'Selecione uma conta para movimentar o valor.',
+      });
       return;
     }
     try {
@@ -846,36 +946,46 @@ function GoalDetailContent({
             : goal.status;
       setAdjustmentAmount(numberToCurrencyMaskBRL(0));
       setMode('detail');
+      showToast({
+        type: 'success',
+        title: adjustmentType === 'deposit' ? 'Valor guardado!' : 'Resgate registrado!',
+      });
       onSaved(nextStatus);
     } catch (error) {
-      Alert.alert(
-        'Não foi possível atualizar',
-        error instanceof Error ? error.message : 'Tente novamente.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível atualizar',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     } finally {
       setIsSaving(false);
     }
   };
 
-  const confirmDelete = () => {
-    Alert.alert('Excluir objetivo', `Deseja excluir “${goal.name}”?`, [
-      { text: 'Cancelar', style: 'cancel' },
-      {
-        text: 'Excluir',
-        style: 'destructive',
-        onPress: async () => {
-          try {
-            await deleteGoal(goal.id, userId);
-            onDeleted();
-          } catch (error) {
-            Alert.alert(
-              'Não foi possível excluir',
-              error instanceof Error ? error.message : 'Tente novamente.'
-            );
-          }
-        },
-      },
-    ]);
+  const confirmDelete = async () => {
+    const accepted = await confirm({
+      title: 'Excluir objetivo?',
+      message: `Deseja excluir “${goal.name}”? Esta ação não pode ser desfeita.`,
+      confirmText: 'Excluir',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!accepted) return;
+
+    try {
+      await deleteGoal(goal.id, userId);
+      showToast({
+        type: 'success',
+        title: 'Objetivo excluído',
+      });
+      onDeleted();
+    } catch (error) {
+      showToast({
+        type: 'error',
+        title: 'Não foi possível excluir',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
+    }
   };
 
   if (mode === 'edit') {
@@ -896,29 +1006,39 @@ function GoalDetailContent({
 
   return (
     <>
-      <View className="flex-row items-center justify-between border-b border-slate-100 px-5 py-4 dark:border-slate-700">
+      <View
+        className="flex-row items-center justify-between px-5 py-4"
+        style={{ borderBottomWidth: 1, borderBottomColor: colors.border }}
+      >
         <View className="flex-1 flex-row items-center">
           <View
             style={{ backgroundColor: `${goal.color}20` }}
-            className="mr-3 h-10 w-10 items-center justify-center rounded-full"
+            className="mr-3.5 h-11 w-11 items-center justify-center rounded-full"
           >
-            {React.createElement(Icon, { size: 20, color: goal.color })}
+            {React.createElement(Icon, { size: 22, color: goal.color })}
           </View>
-          <View className="flex-1">
-            <Text numberOfLines={1} className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+          <View className="flex-1 pr-2">
+            <Text
+              numberOfLines={1}
+              className="text-xl font-extrabold"
+              style={{ color: colors.text }}
+            >
               {mode === 'adjust' ? 'Movimentar objetivo' : goal.name}
             </Text>
             {mode === 'detail' && (
-              <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">Detalhes do objetivo</Text>
+              <Text className="mt-0.5 text-sm" style={{ color: colors.textMuted }}>
+                Detalhes do objetivo
+              </Text>
             )}
           </View>
         </View>
         <Pressable
           onPress={onClose}
           accessibilityLabel="Fechar"
-          className="h-9 w-9 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-700"
+          className="h-11 w-11 items-center justify-center rounded-full"
+          style={{ backgroundColor: colors.background }}
         >
-          <X size={19} color={colors.textMuted} />
+          <X size={20} color={colors.textMuted} />
         </Pressable>
       </View>
 
@@ -929,13 +1049,16 @@ function GoalDetailContent({
       >
         {mode === 'adjust' ? (
           <>
-            <Text className="text-center text-sm text-slate-500 dark:text-slate-400">
+            <Text className="text-center text-base" style={{ color: colors.textMuted }}>
               Saldo guardado: {formatCurrency(goal.current_amount)}
             </Text>
-            <Text className="mb-2 mt-5 text-sm font-bold text-slate-900 dark:text-slate-100">
+            <Text className="mb-2 mt-5 text-base font-bold" style={{ color: colors.text }}>
               Como deseja movimentar?
             </Text>
-            <View className="flex-row rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+            <View
+              className="flex-row rounded-2xl p-1"
+              style={{ backgroundColor: colors.background, borderWidth: 1, borderColor: colors.border }}
+            >
               {([
                 { id: 'adjust_only', label: 'Apenas ajustar saldo' },
                 { id: 'account', label: 'Vincular a uma conta' },
@@ -947,11 +1070,12 @@ function GoalDetailContent({
                     onPress={() => setMovementMode(id)}
                     accessibilityRole="button"
                     accessibilityState={{ selected }}
-                    className={`flex-1 items-center justify-center rounded-lg px-2 py-3 ${selected ? 'bg-white dark:bg-slate-700' : ''}`}
-                    style={selected ? ACTIVE_TAB_SHADOW : undefined}
+                    className="min-h-[44px] flex-1 items-center justify-center rounded-xl px-2 py-3"
+                    style={selected ? { backgroundColor: colors.card, ...ACTIVE_TAB_SHADOW } : undefined}
                   >
                     <Text
-                      className={`text-center text-xs font-bold ${selected ? 'text-primary' : 'text-slate-500 dark:text-slate-400'}`}
+                      className="text-center text-sm font-bold"
+                      style={{ color: selected ? colors.primary : colors.textMuted }}
                     >
                       {label}
                     </Text>
@@ -961,17 +1085,17 @@ function GoalDetailContent({
             </View>
             {movementMode === 'account' ? (
               <View className="mt-4">
-                <Text className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+                <Text className="mb-2 text-base font-bold" style={{ color: colors.text }}>
                   {adjustmentType === 'deposit' ? 'Conta de origem' : 'Conta de destino'}
                 </Text>
                 {accountsError ? (
-                  <Text className="text-xs text-expense">{accountsError}</Text>
+                  <Text className="text-sm text-expense">{accountsError}</Text>
                 ) : accounts.length === 0 ? (
-                  <Text className="text-xs text-slate-500 dark:text-slate-400">
+                  <Text className="text-sm" style={{ color: colors.textMuted }}>
                     Nenhuma conta ativa disponível.
                   </Text>
                 ) : (
-                  <View className="gap-2">
+                  <View className="gap-2.5">
                     {accounts.map((account) => {
                       const selected = account.id === selectedAccountId;
                       return (
@@ -980,7 +1104,7 @@ function GoalDetailContent({
                           onPress={() => setAccountId(account.id)}
                           accessibilityRole="button"
                           accessibilityState={{ selected }}
-                          className="min-h-14 flex-row items-center rounded-2xl border px-3"
+                          className="min-h-[60px] flex-row items-center rounded-2xl border px-3.5"
                           style={{
                             borderColor: selected ? colors.primary : colors.border,
                             backgroundColor: selected ? `${colors.primary}10` : colors.card,
@@ -989,17 +1113,21 @@ function GoalDetailContent({
                           <BankBadge
                             bankPreset={account.bank_code}
                             fallbackColor={account.color}
+                            colorOverride={account.color}
                             size="sm"
                             shape="circle"
                           />
-                          <Text className="ml-3 flex-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          <Text
+                            className="ml-3 flex-1 text-base font-semibold"
+                            style={{ color: colors.text }}
+                          >
                             {account.name}
                           </Text>
-                          <Text className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          <Text className="text-sm font-semibold" style={{ color: colors.textMuted }}>
                             {formatCurrency(account.current_balance)}
                           </Text>
                           {selected ? (
-                            <Check size={17} color={colors.primary} style={{ marginLeft: 8 }} />
+                            <Check size={19} color={colors.primary} style={{ marginLeft: 8 }} />
                           ) : null}
                         </Pressable>
                       );
@@ -1008,7 +1136,10 @@ function GoalDetailContent({
                 )}
               </View>
             ) : null}
-            <View className="mt-5 flex-row rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+            <View
+              className="mt-5 flex-row rounded-2xl p-1"
+              style={{ backgroundColor: colors.background, borderWidth: 1, borderColor: colors.border }}
+            >
               {([
                 { id: 'deposit', label: 'Guardar dinheiro (+)' },
                 { id: 'withdraw', label: 'Resgatar (-)' },
@@ -1018,11 +1149,12 @@ function GoalDetailContent({
                   <Pressable
                     key={id}
                     onPress={() => setAdjustmentType(id)}
-                    className={`flex-1 items-center rounded-lg px-2 py-3 ${selected ? 'bg-white dark:bg-slate-700' : ''}`}
-                    style={selected ? ACTIVE_TAB_SHADOW : undefined}
+                    className="min-h-[44px] flex-1 items-center justify-center rounded-xl px-2 py-3"
+                    style={selected ? { backgroundColor: colors.card, ...ACTIVE_TAB_SHADOW } : undefined}
                   >
                     <Text
-                      className={`text-xs font-bold ${selected ? 'text-primary' : 'text-slate-500 dark:text-slate-400'}`}
+                      className="text-sm font-bold"
+                      style={{ color: selected ? colors.primary : colors.textMuted }}
                     >
                       {label}
                     </Text>
@@ -1034,8 +1166,8 @@ function GoalDetailContent({
               label="Valor da movimentação"
               value={parseCurrencyMaskBRL(adjustmentAmount)}
               onChangeValue={(value) => setAdjustmentAmount(numberToCurrencyMaskBRL(value))}
-              className="mt-5 rounded-2xl bg-slate-50 px-4 py-5 dark:bg-slate-800"
-              labelClassName="text-center text-xs font-semibold text-slate-500 dark:text-slate-400"
+              className="mt-5 rounded-2xl border px-4 py-5"
+              labelClassName="text-center text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400"
               valueContainerClassName="mt-1 min-h-10 flex-row items-center justify-center"
               valueClassName="text-center text-3xl font-extrabold text-slate-900 dark:text-slate-100"
             />
@@ -1043,38 +1175,52 @@ function GoalDetailContent({
               onPress={saveAdjustment}
               disabled={isSaving}
               style={{ backgroundColor: adjustmentType === 'deposit' ? colors.income : colors.expense }}
-              className="mt-5 items-center rounded-2xl py-4 active:opacity-80"
+              className="mt-5 min-h-[54px] items-center justify-center rounded-2xl py-4 active:opacity-80"
             >
-              <Text className="text-sm font-extrabold text-white">
+              <Text className="text-base font-extrabold text-white">
                 {isSaving ? 'SALVANDO...' : adjustmentType === 'deposit' ? 'GUARDAR DINHEIRO' : 'RESGATAR'}
               </Text>
             </Pressable>
-            <Pressable onPress={() => setMode('detail')} className="mt-3 items-center py-3">
-              <Text className="text-sm font-bold text-slate-500 dark:text-slate-400">Voltar aos detalhes</Text>
+            <Pressable
+              onPress={() => setMode('detail')}
+              className="mt-3 min-h-[46px] items-center justify-center py-3"
+            >
+              <Text className="text-base font-bold" style={{ color: colors.textMuted }}>
+                Voltar aos detalhes
+              </Text>
             </Pressable>
           </>
         ) : (
           <>
-            <View className="items-center rounded-3xl bg-slate-50 px-5 py-6 dark:bg-slate-800">
-              <Text className="text-sm font-semibold text-slate-500 dark:text-slate-400">Valor guardado</Text>
-              <Text className="mt-1 text-3xl font-extrabold text-slate-900 dark:text-slate-100">
+            <View
+              className="items-center rounded-3xl px-5 py-6"
+              style={{ backgroundColor: colors.background, borderWidth: 1, borderColor: colors.border }}
+            >
+              <Text className="text-sm font-semibold" style={{ color: colors.textMuted }}>
+                Valor guardado
+              </Text>
+              <Text className="mt-1 text-3xl font-extrabold" style={{ color: colors.text }}>
                 {formatCurrency(goal.current_amount)}
               </Text>
-              <Text className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              <Text className="mt-1 text-base" style={{ color: colors.textMuted }}>
                 de {formatCurrency(goal.target_amount)}
               </Text>
-              <View className="mt-5 h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+              <View
+                className="mt-5 h-3 w-full overflow-hidden rounded-full"
+                style={{ backgroundColor: colors.card }}
+              >
                 <Animated.View
                   style={[{ backgroundColor: goal.color }, progressStyle]}
                   className="h-full rounded-full"
                 />
               </View>
-              <Text className="mt-2 text-xs font-bold" style={{ color: goal.color }}>
+              <Text className="mt-2.5 text-sm font-bold" style={{ color: goal.color }}>
                 {Math.round(progress)}% concluído
               </Text>
               {deadlineStatus && (
                 <Text
-                  className={`mt-2 text-xs font-semibold ${deadlineStatus.expired ? 'text-red-500' : 'text-slate-500 dark:text-slate-400'}`}
+                  className={`mt-2 text-sm font-semibold ${deadlineStatus.expired ? 'text-expense' : ''}`}
+                  style={!deadlineStatus.expired ? { color: colors.textMuted } : undefined}
                 >
                   {deadlineStatus.label === 'Concluído' || deadlineStatus.label === 'Expirado'
                     ? deadlineStatus.label
@@ -1090,10 +1236,10 @@ function GoalDetailContent({
                   setMode('adjust');
                 }}
                 style={{ backgroundColor: colors.income }}
-                className="flex-1 flex-row items-center justify-center rounded-2xl py-4"
+                className="min-h-[52px] flex-1 flex-row items-center justify-center rounded-2xl py-4"
               >
-                <Plus size={17} color="#FFFFFF" />
-                <Text className="ml-2 text-xs font-extrabold text-white">GUARDAR</Text>
+                <Plus size={19} color="#FFFFFF" />
+                <Text className="ml-2 text-sm font-extrabold text-white">GUARDAR</Text>
               </Pressable>
               <Pressable
                 onPress={() => {
@@ -1101,29 +1247,30 @@ function GoalDetailContent({
                   setMode('adjust');
                 }}
                 style={{ backgroundColor: colors.primary }}
-                className="flex-1 flex-row items-center justify-center rounded-2xl py-4"
+                className="min-h-[52px] flex-1 flex-row items-center justify-center rounded-2xl py-4"
               >
-                <DollarSign size={17} color="#FFFFFF" />
-                <Text className="ml-2 text-xs font-extrabold text-white">RESGATAR</Text>
+                <DollarSign size={19} color="#FFFFFF" />
+                <Text className="ml-2 text-sm font-extrabold text-white">RESGATAR</Text>
               </Pressable>
             </View>
 
             <Pressable
               onPress={() => setMode('edit')}
-              className="mt-5 flex-row items-center rounded-2xl border border-slate-200 px-4 py-4 dark:border-slate-700"
+              className="mt-5 min-h-[54px] flex-row items-center rounded-2xl border px-4 py-4"
+              style={{ borderColor: colors.border }}
             >
-              <Pencil size={18} color={colors.primary} />
-              <Text className="ml-3 flex-1 text-sm font-bold text-slate-800 dark:text-slate-100">
+              <Pencil size={20} color={colors.primary} />
+              <Text className="ml-3 flex-1 text-base font-bold" style={{ color: colors.text }}>
                 Editar objetivo
               </Text>
-              <ChevronRight size={17} color={colors.textMuted} />
+              <ChevronRight size={19} color={colors.textMuted} />
             </Pressable>
             <Pressable
-              onPress={confirmDelete}
-              className="mt-3 flex-row items-center rounded-2xl border border-red-100 px-4 py-4 dark:border-red-900"
+              onPress={() => void confirmDelete()}
+              className="mt-3 min-h-[54px] flex-row items-center rounded-2xl border border-expense/40 px-4 py-4"
             >
-              <Trash2 size={18} color="#DC2626" />
-              <Text className="ml-3 text-sm font-bold text-red-600">Excluir objetivo</Text>
+              <Trash2 size={20} color={colors.expense} />
+              <Text className="ml-3 text-base font-bold text-expense">Excluir objetivo</Text>
             </Pressable>
           </>
         )}
@@ -1132,9 +1279,15 @@ function GoalDetailContent({
   );
 }
 
-function FormLabel({ children }: { children: React.ReactNode }) {
+function FormLabel({
+  children,
+  colors,
+}: {
+  children: React.ReactNode;
+  colors: ReturnType<typeof useAppTheme>['colors'];
+}) {
   return (
-    <Text className="mb-2 text-xs font-bold text-slate-600 dark:text-slate-300">
+    <Text className="mb-2 text-sm font-bold" style={{ color: colors.textMuted }}>
       {children}
     </Text>
   );

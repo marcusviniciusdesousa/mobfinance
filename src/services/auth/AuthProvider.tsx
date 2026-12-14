@@ -13,6 +13,7 @@ import { Session, User } from '@supabase/supabase-js';
 import { supabase } from '@/services/supabase';
 import {
   deleteUserAccountCascade,
+  ensureDefaultCategories,
   getProfile,
   upsertProfile,
 } from '@/services/supabaseRepository';
@@ -141,30 +142,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
 
       const email = authUser.email ?? existing?.email ?? '';
 
+      let resolvedProfile: Profile;
+
       if (existing) {
         if (explicitFullName?.trim() && existing.full_name !== resolvedName) {
-          const updated = await upsertProfile({
+          resolvedProfile = await upsertProfile({
             ...existing,
             id: authUser.id,
             email,
             full_name: resolvedName,
           });
-          setProfile(updated);
-          return updated;
+        } else {
+          resolvedProfile = existing;
         }
-        setProfile(existing);
-        return existing;
+      } else {
+        resolvedProfile = await upsertProfile({
+          id: authUser.id,
+          email,
+          full_name: resolvedName,
+          currency: 'BRL',
+          language: 'pt-BR',
+        });
       }
 
-      const created = await upsertProfile({
-        id: authUser.id,
-        email,
-        full_name: resolvedName,
-        currency: 'BRL',
-        language: 'pt-BR',
+      setProfile(resolvedProfile);
+
+      await ensureDefaultCategories(authUser.id).catch((error) => {
+        console.warn('[AuthProvider] Falha ao garantir categorias padrão:', error);
       });
-      setProfile(created);
-      return created;
+
+      return resolvedProfile;
     },
     []
   );

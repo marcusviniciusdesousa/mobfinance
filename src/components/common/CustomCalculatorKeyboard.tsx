@@ -11,6 +11,7 @@ import React, {
 } from 'react';
 import {
   BackHandler,
+  Modal,
   NativeScrollEvent,
   NativeSyntheticEvent,
   Platform,
@@ -34,7 +35,7 @@ import Animated, {
   withRepeat,
   withTiming,
 } from 'react-native-reanimated';
-import { Check, X } from 'lucide-react-native';
+import { Delete } from 'lucide-react-native';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import { numberToCurrencyMaskBRL } from '@/utils/currencyMask';
 import { evaluateAmountExpression } from '@/utils/currencyExpression';
@@ -43,10 +44,92 @@ const CALCULATOR_ROWS = [
   ['7', '8', '9', '÷'],
   ['4', '5', '6', '×'],
   ['1', '2', '3', '-'],
-  [',', '0', '⌫', '+'],
+  ['0', ',', '=', '+'],
 ];
 
-const DEFAULT_KEYBOARD_HEIGHT = 420;
+export type TransactionAccentType =
+  | 'expense'
+  | 'income'
+  | 'card'
+  | 'credit_card'
+  | 'card_expense'
+  | 'transfer';
+
+export function getTransactionAccentColor(
+  type: TransactionAccentType | string | undefined,
+  colors?: { expense?: string; income?: string; primary?: string }
+): string {
+  switch (type) {
+    case 'expense':
+      return '#D4605E';
+    case 'income':
+      return '#2E9E5B';
+    case 'card':
+    case 'credit_card':
+    case 'card_expense':
+      return '#149E8E';
+    case 'transfer':
+      return '#7A6FB0';
+    default:
+      return colors?.primary ?? '#5E35B1';
+  }
+}
+
+function withAlpha(color: string, alpha: number): string {
+  const clamped = Math.max(0, Math.min(1, alpha));
+  const trimmed = color.trim();
+
+  const rgbMatch = trimmed.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgbMatch) {
+    return `rgba(${rgbMatch[1]}, ${rgbMatch[2]}, ${rgbMatch[3]}, ${clamped})`;
+  }
+
+  if (trimmed.startsWith('#')) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0] + hex[0], 16);
+      const g = parseInt(hex[1] + hex[1], 16);
+      const b = parseInt(hex[2] + hex[2], 16);
+      return `rgba(${r}, ${g}, ${b}, ${clamped})`;
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      return `rgba(${r}, ${g}, ${b}, ${clamped})`;
+    }
+  }
+
+  return trimmed;
+}
+
+function formatOperandPtBR(rawOperand: string): string {
+  const trimmed = rawOperand.trim();
+  if (!trimmed) return '';
+  const hasComma = trimmed.includes(',');
+  const [intPartRaw, decPartRaw = ''] = trimmed.split(',');
+  const digitsOnly = intPartRaw.replace(/\D/g, '');
+  const formattedInt = digitsOnly ? Number(digitsOnly).toLocaleString('pt-BR') : '0';
+  return hasComma ? `${formattedInt},${decPartRaw}` : formattedInt;
+}
+
+function formatCalculatorDisplay(draft: string, isInitialZero: boolean): string {
+  if (!draft || (draft === '0' && isInitialZero)) {
+    return '0,00';
+  }
+  const tokens = draft.split(/(\s*[+\-*/]\s*)/);
+  return tokens
+    .map((token) => {
+      const opMatch = token.match(/^\s*([+\-*/])\s*$/);
+      if (opMatch) {
+        const symbol =
+          opMatch[1] === '*' ? '×' : opMatch[1] === '/' ? '÷' : opMatch[1];
+        return ` ${symbol} `;
+      }
+      return formatOperandPtBR(token);
+    })
+    .join('');
+}
 
 type NativeScrollView = React.ElementRef<typeof ScrollView>;
 type NativeView = React.ElementRef<typeof View>;
@@ -60,6 +143,7 @@ interface CalculatorFieldSession {
   id: string;
   draft: string;
   replaceNextDigit: boolean;
+  accentColor?: string;
   onConfirm: (value: number) => void;
   fieldRef: React.RefObject<NativeView | null>;
   scrollContext: CalculatorScrollContextValue | null;
@@ -68,6 +152,7 @@ interface CalculatorFieldSession {
 interface OpenCalculatorField {
   id: string;
   value: number;
+  accentColor?: string;
   onConfirm: (value: number) => void;
   fieldRef: React.RefObject<NativeView | null>;
   scrollContext: CalculatorScrollContextValue | null;
@@ -79,6 +164,7 @@ interface CalculatorKeyboardContextValue {
   keyboardHeight: number;
   openKeyboard: (field: OpenCalculatorField) => void;
   closeKeyboard: () => void;
+  updateFieldAccentColor: (fieldId: string, nextAccentColor?: string) => void;
 }
 
 const CalculatorKeyboardContext = createContext<CalculatorKeyboardContextValue | null>(null);
@@ -94,33 +180,50 @@ export function useCalculatorKeyboard(): CalculatorKeyboardContextValue {
 
 interface CustomCalculatorKeyboardProps {
   children: React.ReactNode;
+  accentColor?: string;
 }
 
-export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardProps) {
-  const { colors } = useAppTheme();
+export function CustomCalculatorKeyboard({
+  children,
+  accentColor,
+}: CustomCalculatorKeyboardProps) {
+  const { colors, isDark } = useAppTheme();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
-  const targetMinHeight = Math.max(Math.round(windowHeight * 0.56), 460);
+  const panelHeight = Math.min(
+    Math.max(Math.round(windowHeight * 0.58), 460),
+    Math.round(windowHeight * 0.72)
+  );
   const [session, setSession] = useState<CalculatorFieldSession | null>(null);
   const [measuredPanelHeight, setMeasuredPanelHeight] = useState(0);
   const [isRendered, setIsRendered] = useState(false);
-  const panelHeightRef = useRef<number>(targetMinHeight + 80);
+  const panelHeightRef = useRef<number>(panelHeight + 40);
   const panelProgress = useSharedValue(1);
   const backdropOpacity = useSharedValue(0);
   const isOpen = session !== null;
   const keyboardHeight = isOpen
-    ? Math.max(measuredPanelHeight, targetMinHeight + insets.bottom)
+    ? Math.max(measuredPanelHeight, panelHeight)
     : 0;
+
+  const activeAccent = session?.accentColor || accentColor || colors.primary;
 
   const closeKeyboard = useCallback(() => setSession(null), []);
 
-  const openKeyboard = useCallback(
-    (field: OpenCalculatorField) => {
-      const { value, ...fieldSession } = field;
-      setSession({
-        ...fieldSession,
-        draft: value === 0 ? '0' : value.toFixed(2).replace('.', ','),
-        replaceNextDigit: true,
+  const openKeyboard = useCallback((field: OpenCalculatorField) => {
+    const { value, ...fieldSession } = field;
+    setSession({
+      ...fieldSession,
+      draft: value === 0 ? '0' : value.toFixed(2).replace('.', ','),
+      replaceNextDigit: true,
+    });
+  }, []);
+
+  const updateFieldAccentColor = useCallback(
+    (fieldId: string, nextAccentColor?: string) => {
+      setSession((current) => {
+        if (!current || current.id !== fieldId) return current;
+        if (current.accentColor === nextAccentColor) return current;
+        return { ...current, accentColor: nextAccentColor };
       });
     },
     []
@@ -130,10 +233,10 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
     if (isOpen) {
       setIsRendered(true);
       panelProgress.value = withTiming(0, {
-        duration: 180,
+        duration: 190,
         easing: Easing.out(Easing.cubic),
       });
-      backdropOpacity.value = withTiming(1, { duration: 180 });
+      backdropOpacity.value = withTiming(1, { duration: 190 });
 
       const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
         closeKeyboard();
@@ -144,14 +247,14 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
       panelProgress.value = withTiming(
         1,
         {
-          duration: 140,
+          duration: 150,
           easing: Easing.out(Easing.cubic),
         },
         () => {
           runOnJS(setIsRendered)(false);
         }
       );
-      backdropOpacity.value = withTiming(0, { duration: 140 });
+      backdropOpacity.value = withTiming(0, { duration: 150 });
     }
   }, [backdropOpacity, closeKeyboard, isOpen, panelProgress]);
 
@@ -179,7 +282,9 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
   }, [keyboardHeight, session?.id, windowHeight]);
 
   const panelAnimatedStyle = useAnimatedStyle(() => ({
-    transform: [{ translateY: interpolate(panelProgress.value, [0, 1], [0, panelHeightRef.current + 40]) }],
+    transform: [
+      { translateY: interpolate(panelProgress.value, [0, 1], [0, panelHeightRef.current + 40]) },
+    ],
   }));
   const backdropAnimatedStyle = useAnimatedStyle(() => ({
     opacity: backdropOpacity.value,
@@ -192,14 +297,39 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
       keyboardHeight,
       openKeyboard,
       closeKeyboard,
+      updateFieldAccentColor,
     }),
-    [closeKeyboard, keyboardHeight, openKeyboard, session?.draft, session?.id]
+    [
+      closeKeyboard,
+      keyboardHeight,
+      openKeyboard,
+      session?.draft,
+      session?.id,
+      updateFieldAccentColor,
+    ]
   );
 
   function triggerLightHaptic() {
     if (Platform.OS !== 'web') {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     }
+  }
+
+  function evaluateEquals() {
+    triggerLightHaptic();
+    setSession((current) => {
+      if (!current) return current;
+      const result = evaluateAmountExpression(current.draft);
+      if (result === null) return current;
+      const nextDraft = Number.isInteger(result)
+        ? String(result)
+        : result.toFixed(2).replace('.', ',');
+      return {
+        ...current,
+        draft: nextDraft,
+        replaceNextDigit: true,
+      };
+    });
   }
 
   function updateDraft(key: string) {
@@ -243,7 +373,11 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
 
       if (key === '⌫') {
         const nextDraft = current.draft.trimEnd().slice(0, -1).trimEnd() || '0';
-        return { ...current, draft: nextDraft, replaceNextDigit: false };
+        return {
+          ...current,
+          draft: nextDraft,
+          replaceNextDigit: nextDraft === '0',
+        };
       }
 
       const operator = key === '×' ? '*' : key === '÷' ? '/' : key;
@@ -271,157 +405,361 @@ export function CustomCalculatorKeyboard({ children }: CustomCalculatorKeyboardP
   }
 
   const isDraftInvalid = Boolean(session && evaluateAmountExpression(session.draft) === null);
+  const formattedDisplay = formatCalculatorDisplay(
+    session?.draft ?? '0',
+    Boolean(session?.replaceNextDigit && session?.draft === '0')
+  );
 
   return (
     <CalculatorKeyboardContext.Provider value={contextValue}>
-      <View className="flex-1">
+      <View style={styles.rootWrapper}>
         {children}
-        <View
-          pointerEvents={isOpen ? 'box-none' : 'none'}
-          style={[StyleSheet.absoluteFill, { zIndex: 9999, elevation: 9999 }]}
-        >
-          <Animated.View
-            pointerEvents={isOpen ? 'auto' : 'none'}
-            style={[
-              StyleSheet.absoluteFill,
-              backdropAnimatedStyle,
-              { backgroundColor: 'rgba(15, 23, 42, 0.45)' },
-            ]}
+        {isRendered || isOpen ? (
+          <Modal
+            visible
+            transparent
+            animationType="none"
+            statusBarTranslucent
+            onRequestClose={closeKeyboard}
           >
-            <Pressable
-              onPress={closeKeyboard}
-              accessibilityLabel="Fechar calculadora"
-              style={StyleSheet.absoluteFill}
-            />
-          </Animated.View>
-          {(isRendered || isOpen) ? (
-            <Animated.View
-              pointerEvents={isOpen ? 'auto' : 'none'}
-              onLayout={(event) => {
-                const nextHeight = event.nativeEvent.layout.height;
-                panelHeightRef.current = nextHeight;
-                if (isOpen && Math.abs(nextHeight - keyboardHeight) > 1) {
-                  setMeasuredPanelHeight(nextHeight);
-                }
-              }}
-              style={[
-                {
-                  position: 'absolute',
-                  right: 0,
-                  bottom: 0,
-                  left: 0,
-                  zIndex: 1,
-                  borderTopLeftRadius: 24,
-                  borderTopRightRadius: 24,
-                  borderTopWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.card,
-                  minHeight: targetMinHeight,
-                  paddingHorizontal: 12,
-                  paddingTop: 14,
-                  paddingBottom: Math.max(insets.bottom, 12),
-                },
-                panelAnimatedStyle,
-              ]}
-            >
-              <View className="mb-3 flex-row items-center justify-between">
-                <Text className="text-sm font-bold text-slate-700 dark:text-slate-200">
-                  Calculadora
-                </Text>
-                <View className="flex-row items-center gap-2">
+            <View pointerEvents={isOpen ? 'box-none' : 'none'} style={StyleSheet.absoluteFill}>
+              <Animated.View
+                pointerEvents={isOpen ? 'auto' : 'none'}
+                style={[
+                  StyleSheet.absoluteFill,
+                  backdropAnimatedStyle,
+                  styles.backdrop,
+                ]}
+              >
+                <Pressable
+                  onPress={closeKeyboard}
+                  accessibilityLabel="Fechar calculadora"
+                  style={StyleSheet.absoluteFill}
+                />
+              </Animated.View>
+
+              <Animated.View
+                pointerEvents={isOpen ? 'auto' : 'none'}
+                onLayout={(event) => {
+                  const nextHeight = event.nativeEvent.layout.height;
+                  panelHeightRef.current = nextHeight;
+                  if (isOpen && Math.abs(nextHeight - keyboardHeight) > 1) {
+                    setMeasuredPanelHeight(nextHeight);
+                  }
+                }}
+                style={[
+                  styles.panel,
+                  {
+                    borderColor: colors.border,
+                    backgroundColor: colors.card,
+                    height: panelHeight,
+                    paddingBottom: Math.max(insets.bottom, 16),
+                  },
+                  panelAnimatedStyle,
+                ]}
+              >
+                {/* Visor superior estilo Mobills */}
+                <View
+                  style={[
+                    styles.displaySection,
+                    { borderBottomColor: colors.border },
+                  ]}
+                >
+                  <View style={styles.displayTopRow}>
+                    <Text style={[styles.currencyLabel, { color: colors.textMuted }]}>
+                      R$
+                    </Text>
+                    {isDraftInvalid ? (
+                      <Text style={[styles.invalidText, { color: colors.expense }]}>
+                        Expressão incompleta
+                      </Text>
+                    ) : null}
+                  </View>
+
+                  <View style={styles.displayValueRow}>
+                    <Text
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.55}
+                      style={[styles.displayAmountText, { color: colors.text }]}
+                    >
+                      {formattedDisplay}
+                    </Text>
+
+                    <Pressable
+                      onPress={() => updateDraft('⌫')}
+                      onLongPress={() => updateDraft('C')}
+                      accessibilityRole="button"
+                      accessibilityLabel="Apagar último dígito. Segure para limpar."
+                      style={({ pressed }) => [
+                        styles.backspaceButton,
+                        {
+                          backgroundColor: isDark
+                            ? 'rgba(255, 255, 255, 0.10)'
+                            : 'rgba(15, 23, 42, 0.07)',
+                          opacity: pressed ? 0.65 : 1,
+                        },
+                      ]}
+                    >
+                      <Delete size={21} color={colors.text} />
+                    </Pressable>
+                  </View>
+                </View>
+
+                {/* Grade 4x4 da calculadora */}
+                <View style={styles.keypadGrid}>
+                  {CALCULATOR_ROWS.map((row, rowIndex) => (
+                    <View
+                      key={`calculator-row-${rowIndex}`}
+                      style={styles.keypadRow}
+                    >
+                      {row.map((key) => {
+                        const isOperator = ['÷', '×', '-', '+'].includes(key);
+                        const isEquals = key === '=';
+
+                        return (
+                          <Pressable
+                            key={key}
+                            onPress={() => (isEquals ? evaluateEquals() : updateDraft(key))}
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              key === '÷'
+                                ? 'Dividir'
+                                : key === '×'
+                                  ? 'Multiplicar'
+                                  : key === '='
+                                    ? 'Calcular resultado'
+                                    : key
+                            }
+                            style={({ pressed }) => [
+                              styles.keyButton,
+                              isEquals
+                                ? {
+                                    backgroundColor: activeAccent,
+                                    borderWidth: 2,
+                                    borderColor: activeAccent,
+                                    opacity: pressed ? 0.85 : 1,
+                                  }
+                                : isOperator
+                                  ? {
+                                      backgroundColor: withAlpha(
+                                        activeAccent,
+                                        pressed ? (isDark ? 0.28 : 0.2) : isDark ? 0.16 : 0.1
+                                      ),
+                                      borderWidth: 1.5,
+                                      borderColor: withAlpha(
+                                        activeAccent,
+                                        isDark ? 0.48 : 0.38
+                                      ),
+                                    }
+                                  : {
+                                      backgroundColor: pressed
+                                        ? withAlpha(activeAccent, 0.12)
+                                        : 'transparent',
+                                    },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                isEquals
+                                  ? styles.equalsKeyText
+                                  : isOperator
+                                    ? styles.operatorKeyText
+                                    : styles.digitKeyText,
+                                {
+                                  color: isEquals
+                                    ? '#FFFFFF'
+                                    : isOperator
+                                      ? activeAccent
+                                      : colors.text,
+                                },
+                              ]}
+                            >
+                              {key}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ))}
+                </View>
+
+                {/* Rodapé: CANCELAR e CONCLUÍDO */}
+                <View style={styles.footerRow}>
                   <Pressable
-                    onPress={() => updateDraft('C')}
+                    onPress={closeKeyboard}
                     accessibilityRole="button"
-                    accessibilityLabel="Limpar valor"
-                    className="h-11 min-w-11 items-center justify-center rounded-xl bg-slate-100 px-2 dark:bg-slate-700"
+                    accessibilityLabel="Cancelar"
+                    style={({ pressed }) => [
+                      styles.footerButton,
+                      {
+                        borderWidth: 1.5,
+                        borderColor: activeAccent,
+                        backgroundColor: withAlpha(activeAccent, isDark ? 0.1 : 0.05),
+                        opacity: pressed ? 0.75 : 1,
+                      },
+                    ]}
                   >
-                    <Text className="text-sm font-extrabold text-slate-600 dark:text-slate-200">
-                      C
+                    <Text style={[styles.cancelButtonText, { color: activeAccent }]}>
+                      CANCELAR
                     </Text>
                   </Pressable>
+
                   <Pressable
                     onPress={confirmValue}
                     disabled={isDraftInvalid}
                     accessibilityRole="button"
-                    accessibilityLabel="Confirmar valor"
-                    className="h-11 flex-row items-center justify-center gap-1 rounded-xl bg-primary px-3"
-                    style={{
-                      opacity: isDraftInvalid ? 0.5 : 1,
-                    }}
+                    accessibilityLabel="Concluído"
+                    style={({ pressed }) => [
+                      styles.footerButton,
+                      {
+                        backgroundColor: activeAccent,
+                        borderWidth: 1.5,
+                        borderColor: activeAccent,
+                        opacity: isDraftInvalid ? 0.45 : pressed ? 0.85 : 1,
+                      },
+                    ]}
                   >
-                    <Check size={15} color="#FFFFFF" />
-                    <Text className="text-sm font-extrabold text-white">Confirmar</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={closeKeyboard}
-                    accessibilityRole="button"
-                    accessibilityLabel="Fechar calculadora"
-                    className="h-11 w-11 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-700"
-                  >
-                    <X size={17} color={colors.textMuted} />
+                    <Text style={styles.confirmButtonText}>CONCLUÍDO</Text>
                   </Pressable>
                 </View>
-              </View>
-
-              {isDraftInvalid ? (
-                <Text
-                  className="mb-1.5 text-right text-xs font-semibold"
-                  style={{ color: colors.expense }}
-                >
-                  Expressão incompleta ou divisão por zero
-                </Text>
-              ) : null}
-              <Text
-                numberOfLines={1}
-                className="mb-3 rounded-xl bg-background-light px-4 py-4 text-right text-2xl font-extrabold text-slate-900 dark:bg-background-dark dark:text-slate-100"
-              >
-                {session?.draft || '0'}
-              </Text>
-              <View className="flex-1 justify-between gap-2.5">
-                {CALCULATOR_ROWS.map((row, rowIndex) => (
-                  <View
-                    key={`calculator-row-${rowIndex}`}
-                    className="flex-1 flex-row gap-2.5"
-                  >
-                    {row.map((key) => {
-                      const isOperator = ['÷', '×', '-', '+'].includes(key);
-                      return (
-                        <Pressable
-                          key={key}
-                          onPress={() => updateDraft(key)}
-                          accessibilityRole="button"
-                          accessibilityLabel={
-                            key === '⌫'
-                              ? 'Apagar último caractere'
-                              : key === '÷'
-                                ? 'Dividir'
-                                : key === '×'
-                                  ? 'Multiplicar'
-                                  : key
-                          }
-                          className="min-h-[62px] flex-1 items-center justify-center rounded-2xl"
-                          style={{
-                            backgroundColor: isOperator ? `${colors.primary}18` : colors.background,
-                            borderWidth: 1,
-                            borderColor: isOperator ? `${colors.primary}40` : colors.border,
-                          }}
-                        >
-                          <Text className="text-2xl font-extrabold" style={{ color: isOperator ? colors.primary : colors.text }}>
-                            {key}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                ))}
-              </View>
-            </Animated.View>
-          ) : null}
-        </View>
+              </Animated.View>
+            </View>
+          </Modal>
+        ) : null}
       </View>
     </CalculatorKeyboardContext.Provider>
   );
 }
+
+const styles = StyleSheet.create({
+  rootWrapper: {
+    flex: 1,
+  },
+  backdrop: {
+    backgroundColor: 'rgba(15, 23, 42, 0.52)',
+  },
+  panel: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    width: '100%',
+    zIndex: 1,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    borderTopWidth: 1,
+    paddingTop: 14,
+  },
+  displaySection: {
+    width: '100%',
+    paddingHorizontal: 20,
+    paddingBottom: 14,
+    borderBottomWidth: 1,
+  },
+  displayTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  currencyLabel: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  invalidText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  displayValueRow: {
+    marginTop: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 12,
+  },
+  displayAmountText: {
+    flex: 1,
+    textAlign: 'right',
+    fontSize: 36,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+  },
+  backspaceButton: {
+    width: 50,
+    height: 42,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  keypadGrid: {
+    flex: 1,
+    width: '100%',
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 6,
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  keypadRow: {
+    flex: 1,
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  keyButton: {
+    flex: 1,
+    height: '100%',
+    maxHeight: 62,
+    minHeight: 46,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  digitKeyText: {
+    fontSize: 28,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  operatorKeyText: {
+    fontSize: 26,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  equalsKeyText: {
+    fontSize: 28,
+    fontWeight: '900',
+    textAlign: 'center',
+  },
+  footerRow: {
+    width: '100%',
+    marginTop: 8,
+    paddingHorizontal: 20,
+    paddingTop: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+  },
+  footerButton: {
+    flex: 1,
+    height: 52,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  cancelButtonText: {
+    fontSize: 14,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+  },
+  confirmButtonText: {
+    fontSize: 14,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+    color: '#FFFFFF',
+  },
+});
 
 interface CalculatorAmountFieldProps {
   value: number;
@@ -433,6 +771,7 @@ interface CalculatorAmountFieldProps {
   valueContainerClassName?: string;
   valueClassName?: string;
   cursorColor?: string;
+  accentColor?: string;
   autoOpen?: boolean;
 }
 
@@ -446,6 +785,7 @@ export function CalculatorAmountField({
   valueContainerClassName = 'mt-1 min-h-8 flex-row items-center',
   valueClassName = 'text-xl font-extrabold text-slate-900 dark:text-slate-100',
   cursorColor,
+  accentColor,
   autoOpen = false,
 }: CalculatorAmountFieldProps) {
   const { colors } = useAppTheme();
@@ -453,16 +793,37 @@ export function CalculatorAmountField({
   const fieldId = id ?? generatedId;
   const fieldRef = useRef<NativeView>(null);
   const scrollContext = useContext(CalculatorScrollContext);
-  const { activeFieldId, draft, openKeyboard } = useCalculatorKeyboard();
+  const {
+    activeFieldId,
+    draft,
+    openKeyboard,
+    closeKeyboard,
+    updateFieldAccentColor,
+  } = useCalculatorKeyboard();
   const isActive = activeFieldId === fieldId;
   const activeValue = isActive ? evaluateAmountExpression(draft) : null;
   const cursorOpacity = useSharedValue(0);
   const cursorStyle = useAnimatedStyle(() => ({ opacity: cursorOpacity.value }));
   const hasAutoOpened = useRef(false);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+
+  useEffect(() => {
+    return () => {
+      if (isActiveRef.current) {
+        closeKeyboard();
+      }
+    };
+  }, [closeKeyboard]);
+
+  useEffect(() => {
+    if (isActive) {
+      updateFieldAccentColor(fieldId, accentColor);
+    }
+  }, [accentColor, fieldId, isActive, updateFieldAccentColor]);
 
   useEffect(() => {
     if (!isActive) return undefined;
-    // Reanimated shared values drive the cursor on the UI thread.
     // eslint-disable-next-line react-hooks/immutability
     cursorOpacity.value = withRepeat(withTiming(1, { duration: 520 }), -1, true);
     return () => cancelAnimation(cursorOpacity);
@@ -475,13 +836,23 @@ export function CalculatorAmountField({
       openKeyboard({
         id: fieldId,
         value,
+        accentColor,
         onConfirm: onChangeValue,
         fieldRef,
         scrollContext,
       });
     }, 180);
     return () => clearTimeout(timer);
-  }, [autoOpen, fieldId, value, onChangeValue, fieldRef, scrollContext, openKeyboard]);
+  }, [
+    autoOpen,
+    fieldId,
+    value,
+    accentColor,
+    onChangeValue,
+    fieldRef,
+    scrollContext,
+    openKeyboard,
+  ]);
 
   return (
     <Pressable
@@ -490,6 +861,7 @@ export function CalculatorAmountField({
         openKeyboard({
           id: fieldId,
           value,
+          accentColor,
           onConfirm: onChangeValue,
           fieldRef,
           scrollContext,
@@ -501,20 +873,20 @@ export function CalculatorAmountField({
     >
       <Text className={labelClassName}>{label}</Text>
       <View className={valueContainerClassName}>
-        <Text
-          numberOfLines={1}
-          className={valueClassName}
-        >
-            {isActive
-              ? activeValue === null
-                ? `R$ ${draft}`
-                : numberToCurrencyMaskBRL(activeValue)
-              : numberToCurrencyMaskBRL(value)}
+        <Text numberOfLines={1} className={valueClassName}>
+          {isActive
+            ? activeValue === null
+              ? `R$ ${draft}`
+              : numberToCurrencyMaskBRL(activeValue)
+            : numberToCurrencyMaskBRL(value)}
         </Text>
         {isActive ? (
           <Animated.View
             className="ml-1 h-6 w-[2px] rounded-full"
-            style={[{ backgroundColor: cursorColor ?? colors.primary }, cursorStyle]}
+            style={[
+              { backgroundColor: cursorColor ?? accentColor ?? colors.primary },
+              cursorStyle,
+            ]}
           />
         ) : null}
       </View>
@@ -537,10 +909,7 @@ export const CalculatorScrollView = forwardRef<NativeScrollView, ScrollViewProps
             { paddingBottom: Math.max(existingPaddingBottom, keyboardHeight + 24) },
           ]
         : contentContainerStyle;
-    const scrollContext = useMemo(
-      () => ({ scrollRef, scrollOffset }),
-      []
-    );
+    const scrollContext = useMemo(() => ({ scrollRef, scrollOffset }), []);
 
     useImperativeHandle(forwardedRef, () => scrollRef.current!, []);
 

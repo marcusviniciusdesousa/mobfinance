@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import {
   ActivityIndicator,
-  Alert,
   BackHandler,
   Modal,
   Pressable,
@@ -30,6 +29,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react-native';
+import { useToast } from '@/components/common/FeedbackProvider';
 import { getCategoryIcon } from '@/constants/categoryIcons';
 import { supabase } from '@/services/supabase';
 import {
@@ -185,6 +185,7 @@ export default function TransactionsScreen() {
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const { showToast } = useToast();
   const { openTransactionModal } = useTransactionModal();
   const params = useLocalSearchParams<{
     openNewType?: string | string[];
@@ -306,11 +307,15 @@ export default function TransactionsScreen() {
       setTransactions([]);
       setCardTransactions([]);
       setCurrentBalance(0);
-      Alert.alert('Erro ao carregar transações', message);
+      showToast({
+        type: 'error',
+        title: 'Erro ao carregar transações',
+        message,
+      });
     } finally {
       if (seq === loadSeqRef.current) setIsLoading(false);
     }
-  }, [userId, yearMonth]);
+  }, [showToast, userId, yearMonth]);
 
   useFocusEffect(
     useCallback(() => {
@@ -383,24 +388,24 @@ export default function TransactionsScreen() {
     const normalizedSearch = search.trim().toLocaleLowerCase('pt-BR');
     return listItems
       .filter((transaction) => {
-      const matchesSearch = transaction.description
-        .toLocaleLowerCase('pt-BR')
-        .includes(normalizedSearch);
-      const matchesType =
-        activeTypeFilter === 'all' || transaction.type === activeTypeFilter;
-      const matchesStatus =
-        statusFilter === 'all' ||
-        (statusFilter === 'paid' ? transaction.is_paid : !transaction.is_paid);
-      const matchesAccount =
-        !accountFilter ||
-        transaction.account_id === accountFilter ||
-        transaction.destination_account_id === accountFilter;
-      const matchesCategory =
-        categoryFilter === null ||
-        (categoryFilter === '__none__'
-          ? transaction.category_id === null
-          : transaction.category_id === categoryFilter);
-      return matchesSearch && matchesType && matchesStatus && matchesAccount && matchesCategory;
+        const matchesSearch = transaction.description
+          .toLocaleLowerCase('pt-BR')
+          .includes(normalizedSearch);
+        const matchesType =
+          activeTypeFilter === 'all' || transaction.type === activeTypeFilter;
+        const matchesStatus =
+          statusFilter === 'all' ||
+          (statusFilter === 'paid' ? transaction.is_paid : !transaction.is_paid);
+        const matchesAccount =
+          !accountFilter ||
+          transaction.account_id === accountFilter ||
+          transaction.destination_account_id === accountFilter;
+        const matchesCategory =
+          categoryFilter === null ||
+          (categoryFilter === '__none__'
+            ? transaction.category_id === null
+            : transaction.category_id === categoryFilter);
+        return matchesSearch && matchesType && matchesStatus && matchesAccount && matchesCategory;
       })
       .sort((first, second) => {
         if (sortFilter === 'date_asc') return first.transaction_date.localeCompare(second.transaction_date);
@@ -470,10 +475,11 @@ export default function TransactionsScreen() {
         }
       }
     } catch (error) {
-      Alert.alert(
-        'Não foi possível atualizar o status',
-        error instanceof Error ? error.message : 'Tente novamente.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível atualizar o status',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     } finally {
       setTogglingId(null);
     }
@@ -485,22 +491,45 @@ export default function TransactionsScreen() {
     Number(categoryFilter !== null) +
     Number(sortFilter !== 'date_desc');
 
+  const cardSurfaceStyle = {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+  } as const;
+
   return (
-    <SafeAreaView className="flex-1 bg-background-light dark:bg-background-dark" edges={[]}>
+    <SafeAreaView
+      className="flex-1"
+      style={{ backgroundColor: colors.background }}
+      edges={[]}
+    >
+      {/* Cabeçalho integrado ao fundo neutro (estilo Mobills) */}
       <View
-        className="flex-row items-center justify-between bg-primary px-5 pb-5"
-        style={{ paddingTop: Math.max(insets.top, 20) + 10 }}
+        className="flex-row items-center justify-between px-5 pb-4"
+        style={{
+          paddingTop: Math.max(insets.top, 20) + 10,
+          backgroundColor: colors.background,
+        }}
       >
         <View>
-          <Text className="text-2xl font-extrabold text-white">Transações</Text>
-          <Text className="mt-1 text-sm text-white/75">Acompanhe suas movimentações</Text>
+          <Text className="text-2xl font-extrabold" style={{ color: colors.text }}>
+            Transações
+          </Text>
+          <Text className="mt-1 text-sm" style={{ color: colors.textMuted }}>
+            Acompanhe suas movimentações
+          </Text>
         </View>
-        <CalendarDays size={23} color="#FFFFFF" />
+        <View
+          className="h-12 w-12 items-center justify-center rounded-full"
+          style={cardSurfaceStyle}
+        >
+          <CalendarDays size={22} color={colors.primary} />
+        </View>
       </View>
 
       <ScrollView
         className="flex-1"
-        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 16, paddingBottom: 112 }}
+        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 8, paddingBottom: 120 }}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         refreshControl={
@@ -512,47 +541,53 @@ export default function TransactionsScreen() {
           />
         }
       >
-        <View className="mb-4 flex-row items-center justify-between rounded-2xl bg-card-light p-3 dark:bg-card-dark">
+        <View
+          className="mb-4 flex-row items-center justify-between rounded-2xl p-3"
+          style={cardSurfaceStyle}
+        >
           <Pressable
             onPress={() => changeMonth(-1)}
             accessibilityLabel="Mês anterior"
-            className="h-10 w-10 items-center justify-center rounded-full bg-background-light dark:bg-background-dark"
+            className="h-11 w-11 items-center justify-center rounded-full"
+            style={{ backgroundColor: colors.background }}
           >
-            <ArrowLeft size={18} color={colors.textMuted} />
+            <ArrowLeft size={20} color={colors.text} />
           </Pressable>
-          <Text className="text-base font-bold capitalize text-slate-900 dark:text-slate-100">
+          <Text className="text-lg font-bold capitalize" style={{ color: colors.text }}>
             {monthLabel}
           </Text>
           <Pressable
             onPress={() => changeMonth(1)}
             accessibilityLabel="Próximo mês"
-            className="h-10 w-10 items-center justify-center rounded-full bg-background-light dark:bg-background-dark"
+            className="h-11 w-11 items-center justify-center rounded-full"
+            style={{ backgroundColor: colors.background }}
           >
-            <ArrowRight size={18} color={colors.textMuted} />
+            <ArrowRight size={20} color={colors.text} />
           </Pressable>
         </View>
 
-        <View className="mb-2 flex-row gap-2">
-          <View className="flex-1 rounded-2xl bg-card-light p-4 dark:bg-card-dark">
-            <Wallet size={18} color={colors.primary} />
-            <Text className="mt-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+        <View className="mb-3 flex-row gap-3">
+          <View className="flex-1 rounded-2xl p-4" style={cardSurfaceStyle}>
+            <Wallet size={20} color={colors.primary} />
+            <Text className="mt-2 text-xs font-semibold" style={{ color: colors.textMuted }}>
               Saldo atual
             </Text>
             <Text
-              className="mt-0.5 text-base font-extrabold text-slate-900 dark:text-slate-100"
+              className="mt-1 text-lg font-extrabold"
+              style={{ color: colors.text }}
               numberOfLines={1}
               adjustsFontSizeToFit
             >
               {formatCurrencyBRL(currentBalance)}
             </Text>
           </View>
-          <View className="flex-1 rounded-2xl bg-card-light p-4 dark:bg-card-dark">
-            <ArrowLeftRight size={18} color={colors.primary} />
-            <Text className="mt-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+          <View className="flex-1 rounded-2xl p-4" style={cardSurfaceStyle}>
+            <ArrowLeftRight size={20} color={colors.primary} />
+            <Text className="mt-2 text-xs font-semibold" style={{ color: colors.textMuted }}>
               Balanço mensal
             </Text>
             <Text
-              className={`mt-0.5 text-base font-extrabold ${
+              className={`mt-1 text-lg font-extrabold ${
                 monthlyTotals.balance >= 0 ? 'text-income' : 'text-expense'
               }`}
               numberOfLines={1}
@@ -560,21 +595,26 @@ export default function TransactionsScreen() {
             >
               {formatCurrencyBRL(monthlyTotals.balance)}
             </Text>
-            <Text className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+            <Text className="mt-0.5 text-[11px]" style={{ color: colors.textMuted }}>
               Apenas efetivados em conta
             </Text>
           </View>
         </View>
-        <View className="mb-4 flex-row gap-2">
-          <View className="flex-1 flex-row items-center rounded-2xl border border-slate-200 bg-card-light px-4 dark:border-slate-700 dark:bg-card-dark">
-            <Search size={19} color={colors.textMuted} />
+
+        <View className="mb-4 flex-row gap-2.5">
+          <View
+            className="flex-1 flex-row items-center rounded-2xl px-4"
+            style={cardSurfaceStyle}
+          >
+            <Search size={20} color={colors.textMuted} />
             <TextInput
               value={search}
               onChangeText={setSearch}
               placeholder="Buscar por descrição"
               placeholderTextColor={colors.textMuted}
               accessibilityLabel="Buscar transações por descrição"
-              className="h-14 flex-1 px-3 text-base text-slate-900 dark:text-slate-100"
+              className="h-14 flex-1 px-3 text-base"
+              style={{ color: colors.text }}
               returnKeyType="search"
             />
             {search.length > 0 ? (
@@ -584,7 +624,7 @@ export default function TransactionsScreen() {
                 accessibilityLabel="Limpar busca"
                 className="p-2"
               >
-                <X size={18} color={colors.textMuted} />
+                <X size={19} color={colors.textMuted} />
               </Pressable>
             ) : null}
           </View>
@@ -592,13 +632,13 @@ export default function TransactionsScreen() {
             onPress={() => setFilterSheetVisible(true)}
             accessibilityRole="button"
             accessibilityLabel="Abrir filtros avançados"
-            className="h-14 w-14 items-center justify-center rounded-2xl border"
-            style={{ borderColor: colors.border, backgroundColor: colors.card }}
+            className="h-14 w-14 items-center justify-center rounded-2xl"
+            style={cardSurfaceStyle}
           >
-            <SlidersHorizontal size={21} color={colors.primary} />
+            <SlidersHorizontal size={22} color={colors.primary} />
             {activeFiltersCount > 0 ? (
               <View className="absolute right-1 top-1 h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1">
-                <Text className="text-[10px] font-extrabold text-white">{activeFiltersCount}</Text>
+                <Text className="text-[11px] font-extrabold text-white">{activeFiltersCount}</Text>
               </View>
             ) : null}
           </Pressable>
@@ -618,14 +658,16 @@ export default function TransactionsScreen() {
                   setTypeFilter(filter.value);
                   if (requestedFilterType) router.setParams({ type: undefined });
                 }}
-                className={`rounded-full px-4 py-2 ${
-                  selected ? 'bg-primary' : 'bg-card-light dark:bg-card-dark'
-                }`}
+                className="min-h-[42px] items-center justify-center rounded-full px-4 py-2"
+                style={{
+                  backgroundColor: selected ? colors.primary : colors.card,
+                  borderWidth: selected ? 0 : 1,
+                  borderColor: colors.border,
+                }}
               >
                 <Text
-                  className={`text-xs font-semibold ${
-                    selected ? 'text-white' : 'text-slate-600 dark:text-slate-300'
-                  }`}
+                  className="text-sm font-semibold"
+                  style={{ color: selected ? '#FFFFFF' : colors.text }}
                 >
                   {filter.label}
                 </Text>
@@ -674,19 +716,24 @@ export default function TransactionsScreen() {
             <ActivityIndicator color={colors.primary} />
           </View>
         ) : loadError ? (
-          <View className="rounded-2xl bg-card-light px-5 py-8 dark:bg-card-dark">
-            <Text className="text-center text-sm font-medium text-expense">{loadError}</Text>
+          <View className="rounded-2xl px-5 py-8" style={cardSurfaceStyle}>
+            <Text className="text-center text-base font-medium text-expense">{loadError}</Text>
             <Pressable onPress={() => void loadTransactions()} className="mt-4 items-center">
-              <Text className="text-sm font-bold text-primary dark:text-primary-light">Tentar novamente</Text>
+              <Text className="text-base font-bold" style={{ color: colors.primary }}>
+                Tentar novamente
+              </Text>
             </Pressable>
           </View>
         ) : Object.keys(groupedTransactions).length === 0 ? (
-          <View className="items-center rounded-2xl bg-card-light px-5 py-9 dark:bg-card-dark">
+          <View className="items-center rounded-2xl px-5 py-10" style={cardSurfaceStyle}>
             <ReceiptEmptyIcon color={colors.textMuted} />
-            <Text className="mt-3 text-sm font-bold text-slate-800 dark:text-slate-200">
+            <Text className="mt-3 text-base font-bold" style={{ color: colors.text }}>
               Nenhuma transação encontrada
             </Text>
-            <Text className="mt-1 text-center text-xs leading-5 text-slate-500 dark:text-slate-400">
+            <Text
+              className="mt-1 text-center text-sm leading-5"
+              style={{ color: colors.textMuted }}
+            >
               {listItems.length === 0
                 ? 'Seus lançamentos deste mês aparecerão aqui.'
                 : 'Tente ajustar a busca ou os filtros selecionados.'}
@@ -700,12 +747,16 @@ export default function TransactionsScreen() {
               layout={LinearTransition.springify()}
               className="mb-4"
             >
-              <Text className="mb-2 ml-1 text-xs font-bold capitalize text-slate-500 dark:text-slate-400">
+              <Text
+                className="mb-2 ml-1 text-sm font-bold capitalize"
+                style={{ color: colors.textMuted }}
+              >
                 {formatTransactionDate(date)}
               </Text>
               <Animated.View
                 layout={LinearTransition.springify()}
-                className="rounded-2xl bg-card-light px-4 dark:bg-card-dark"
+                className="rounded-3xl px-4"
+                style={cardSurfaceStyle}
               >
                 {items.map((transaction, index) => {
                   const amountColor =
@@ -713,7 +764,7 @@ export default function TransactionsScreen() {
                       ? 'text-income'
                       : transaction.type === 'expense'
                         ? 'text-expense'
-                        : 'text-slate-800 dark:text-slate-200';
+                        : '';
                   const cardItem = transaction.cardTransaction;
                   const category = transaction.category_id
                     ? categoryMap.get(transaction.category_id)
@@ -727,129 +778,137 @@ export default function TransactionsScreen() {
                     Boolean(transaction.installment_number);
                   return (
                     <Animated.View key={transaction.id} layout={LinearTransition.springify()}>
-                    <Pressable
-                      onPress={() => openTransactionForEditing(transaction)}
-                      className={`flex-row items-center py-4 ${
-                        index < items.length - 1 ? 'border-b border-slate-100 dark:border-slate-700' : ''
-                      }`}
-                    >
-                      <View
-                        className="mr-3 h-11 w-11 items-center justify-center rounded-full"
-                        style={{
-                          backgroundColor:
-                            CategoryIcon && category
-                              ? `${category.color}20`
-                              : colors.background,
-                        }}
+                      <Pressable
+                        onPress={() => openTransactionForEditing(transaction)}
+                        className="min-h-[72px] flex-row items-center py-4"
+                        style={
+                          index < items.length - 1
+                            ? { borderBottomWidth: 1, borderBottomColor: colors.border }
+                            : undefined
+                        }
                       >
-                        {CategoryIcon && category ? (
-                          React.createElement(CategoryIcon, { size: 20, color: category.color })
-                        ) : transaction.type === 'income' ? (
-                          <ArrowUpCircle size={21} color={colors.income} />
-                        ) : transaction.type === 'expense' ? (
-                          <ArrowDownCircle size={21} color={colors.expense} />
-                        ) : (
-                          <ArrowLeftRight size={20} color={colors.primary} />
-                        )}
-                      </View>
-                      <View className="flex-1 pr-2">
-                        <View className="flex-row items-center gap-1.5">
-                          <Text
-                            className="flex-shrink text-base font-semibold text-slate-900 dark:text-slate-100"
-                            numberOfLines={1}
-                          >
-                            {transaction.description}
-                          </Text>
-                          {hasInstallments ? (
-                            <View
-                              className="rounded-full px-2 py-0.5"
-                              style={{ backgroundColor: `${colors.primary}15` }}
-                            >
-                              <Text
-                                className="text-[10px] font-bold"
-                                style={{ color: colors.primary }}
-                              >
-                                {transaction.installment_number}/{transaction.installment_total}
-                              </Text>
-                            </View>
-                          ) : null}
+                        <View
+                          className="mr-3.5 h-12 w-12 items-center justify-center rounded-full"
+                          style={{
+                            backgroundColor:
+                              CategoryIcon && category
+                                ? `${category.color}20`
+                                : colors.background,
+                          }}
+                        >
+                          {CategoryIcon && category ? (
+                            React.createElement(CategoryIcon, { size: 22, color: category.color })
+                          ) : transaction.type === 'income' ? (
+                            <ArrowUpCircle size={23} color={colors.income} />
+                          ) : transaction.type === 'expense' ? (
+                            <ArrowDownCircle size={23} color={colors.expense} />
+                          ) : (
+                            <ArrowLeftRight size={22} color={colors.primary} />
+                          )}
                         </View>
-                        <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                          {getTransactionTypeLabel(transaction.type)}
-                          {category ? ` · ${category.name}` : ''}
-                        </Text>
-                      </View>
-                      <View className="items-end gap-1">
-                        <Text className={`text-base font-extrabold ${amountColor}`} numberOfLines={1}>
-                          {getTransactionAmount(transaction)}
-                        </Text>
-                        {cardItem ? (
+                        <View className="flex-1 pr-2">
                           <View className="flex-row items-center gap-1.5">
-                            <CreditCard
-                              size={13}
-                              color={transaction.is_paid ? colors.income : colors.primary}
-                            />
                             <Text
-                              className="text-xs font-semibold"
-                              style={{
-                                color: transaction.is_paid ? colors.income : colors.primary,
-                              }}
+                              className="flex-shrink text-base font-bold"
+                              style={{ color: colors.text }}
                               numberOfLines={1}
                             >
-                              {cardItem.card_name
-                                ? `${cardItem.card_name} · ${
-                                    transaction.is_paid ? 'Fatura paga' : 'Fatura em aberto'
-                                  }`
-                                : transaction.is_paid
-                                  ? 'Fatura paga'
-                                  : 'Fatura em aberto'}
+                              {transaction.description}
                             </Text>
-                          </View>
-                        ) : (
-                          <Pressable
-                            onPress={(event) => {
-                              event.stopPropagation();
-                              void handleTogglePaid(transaction);
-                            }}
-                            accessibilityLabel={
-                              transaction.is_paid
-                                ? transaction.type === 'income'
-                                  ? 'Marcar receita como não recebida'
-                                  : 'Marcar transação como não paga'
-                                : transaction.type === 'income'
-                                  ? 'Marcar receita como recebida'
-                                  : 'Marcar transação como paga'
-                            }
-                            className="flex-row items-center gap-1.5"
-                          >
-                            <Animated.View
-                              key={transaction.is_paid ? 'paid' : 'pending'}
-                              entering={FadeIn.duration(120)}
-                              className={`h-5 w-5 items-center justify-center rounded-full ${
-                                transaction.is_paid
-                                  ? 'bg-income'
-                                  : 'border border-amber-500 bg-transparent'
-                              }`}
-                            >
-                              {transaction.is_paid ? (
-                                <Text className="text-[12px] font-extrabold leading-4 text-white">
-                                  ✓
+                            {hasInstallments ? (
+                              <View
+                                className="rounded-full px-2 py-0.5"
+                                style={{ backgroundColor: `${colors.primary}15` }}
+                              >
+                                <Text
+                                  className="text-xs font-bold"
+                                  style={{ color: colors.primary }}
+                                >
+                                  {transaction.installment_number}/{transaction.installment_total}
                                 </Text>
-                              ) : null}
-                            </Animated.View>
-                            <Text
-                              className={`text-[11px] font-semibold ${
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text className="mt-1 text-sm" style={{ color: colors.textMuted }}>
+                            {getTransactionTypeLabel(transaction.type)}
+                            {category ? ` · ${category.name}` : ''}
+                          </Text>
+                        </View>
+                        <View className="items-end gap-1.5">
+                          <Text
+                            className={`text-base font-extrabold ${amountColor}`}
+                            style={!amountColor ? { color: colors.text } : undefined}
+                            numberOfLines={1}
+                          >
+                            {getTransactionAmount(transaction)}
+                          </Text>
+                          {cardItem ? (
+                            <View className="flex-row items-center gap-1.5">
+                              <CreditCard
+                                size={14}
+                                color={transaction.is_paid ? colors.income : colors.primary}
+                              />
+                              <Text
+                                className="text-xs font-semibold"
+                                style={{
+                                  color: transaction.is_paid ? colors.income : colors.primary,
+                                }}
+                                numberOfLines={1}
+                              >
+                                {cardItem.card_name
+                                  ? `${cardItem.card_name} · ${
+                                      transaction.is_paid ? 'Fatura paga' : 'Fatura em aberto'
+                                    }`
+                                  : transaction.is_paid
+                                    ? 'Fatura paga'
+                                    : 'Fatura em aberto'}
+                              </Text>
+                            </View>
+                          ) : (
+                            <Pressable
+                              onPress={(event) => {
+                                event.stopPropagation();
+                                void handleTogglePaid(transaction);
+                              }}
+                              accessibilityLabel={
                                 transaction.is_paid
-                                  ? 'text-income'
-                                  : 'text-amber-600 dark:text-amber-400'
-                              }`}
+                                  ? transaction.type === 'income'
+                                    ? 'Marcar receita como não recebida'
+                                    : 'Marcar transação como não paga'
+                                  : transaction.type === 'income'
+                                    ? 'Marcar receita como recebida'
+                                    : 'Marcar transação como paga'
+                              }
+                              className="min-h-[30px] flex-row items-center gap-1.5 pl-1"
                             >
-                              {getTransactionStatusLabel(transaction)}
-                            </Text>
-                          </Pressable>
-                        )}
-                      </View>
-                    </Pressable>
+                              <Animated.View
+                                key={transaction.is_paid ? 'paid' : 'pending'}
+                                entering={FadeIn.duration(120)}
+                                className={`h-6 w-6 items-center justify-center rounded-full ${
+                                  transaction.is_paid
+                                    ? 'bg-income'
+                                    : 'border border-amber-500 bg-transparent'
+                                }`}
+                              >
+                                {transaction.is_paid ? (
+                                  <Text className="text-xs font-extrabold leading-4 text-white">
+                                    ✓
+                                  </Text>
+                                ) : null}
+                              </Animated.View>
+                              <Text
+                                className={`text-xs font-semibold ${
+                                  transaction.is_paid
+                                    ? 'text-income'
+                                    : 'text-amber-600 dark:text-amber-400'
+                                }`}
+                              >
+                                {getTransactionStatusLabel(transaction)}
+                              </Text>
+                            </Pressable>
+                          )}
+                        </View>
+                      </Pressable>
                     </Animated.View>
                   );
                 })}
@@ -886,7 +945,7 @@ export default function TransactionsScreen() {
 }
 
 function ReceiptEmptyIcon({ color }: { color: string }) {
-  return <CalendarDays size={26} color={color} />;
+  return <CalendarDays size={28} color={color} />;
 }
 
 function FilterChip({
@@ -903,13 +962,13 @@ function FilterChip({
       onPress={onRemove}
       accessibilityRole="button"
       accessibilityLabel={`Remover filtro ${label}`}
-      className="flex-row items-center rounded-full border px-3 py-1.5"
+      className="min-h-[36px] flex-row items-center rounded-full border px-3.5 py-1.5"
       style={{ borderColor: `${colors.primary}50`, backgroundColor: `${colors.primary}10` }}
     >
-      <Text className="max-w-40 text-xs font-semibold" style={{ color: colors.primary }} numberOfLines={1}>
+      <Text className="max-w-44 text-sm font-semibold" style={{ color: colors.primary }} numberOfLines={1}>
         {label}
       </Text>
-      <Text className="ml-1.5 text-sm font-bold" style={{ color: colors.primary }}>×</Text>
+      <Text className="ml-1.5 text-base font-bold" style={{ color: colors.primary }}>×</Text>
     </Pressable>
   );
 }
@@ -957,7 +1016,7 @@ function TransactionFilterSheet({
         <Pressable
           onPress={onClose}
           accessibilityLabel="Fechar filtros"
-          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.55)' }]}
+          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.6)' }]}
         />
         <View className="flex-1 justify-end">
           <Animated.View
@@ -967,23 +1026,23 @@ function TransactionFilterSheet({
           >
             <View className="mb-3 flex-row items-center justify-between">
               <View>
-                <Text className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
+                <Text className="text-xl font-extrabold" style={{ color: colors.text }}>
                   Filtros
                 </Text>
-                <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                <Text className="mt-1 text-sm" style={{ color: colors.textMuted }}>
                   Refine as movimentações exibidas
                 </Text>
               </View>
               <Pressable onPress={onClose} accessibilityLabel="Fechar filtros" className="px-2 py-2">
-                <Text className="text-sm font-bold" style={{ color: colors.primary }}>Fechar</Text>
+                <Text className="text-base font-bold" style={{ color: colors.primary }}>Fechar</Text>
               </Pressable>
             </View>
-            {error ? <Text className="mb-2 text-xs text-expense">{error}</Text> : null}
+            {error ? <Text className="mb-2 text-sm text-expense">{error}</Text> : null}
             <ScrollView
               showsVerticalScrollIndicator={false}
               contentContainerStyle={{ paddingBottom: 16 }}
             >
-              <Text className="mb-2 mt-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+              <Text className="mb-2 mt-2 text-base font-bold" style={{ color: colors.text }}>
                 Status
               </Text>
               <View className="mb-4 flex-row gap-2">
@@ -997,14 +1056,14 @@ function TransactionFilterSheet({
                       onPress={() => onSelectStatus(value)}
                       accessibilityRole="button"
                       accessibilityState={{ selected }}
-                      className="flex-1 items-center rounded-full border px-2 py-3"
+                      className="min-h-[46px] flex-1 items-center justify-center rounded-full border px-2 py-3"
                       style={{
                         borderColor: selected ? colors.primary : colors.border,
                         backgroundColor: selected ? `${colors.primary}12` : colors.card,
                       }}
                     >
                       <Text
-                        className="text-xs font-bold"
+                        className="text-sm font-bold"
                         style={{ color: selected ? colors.primary : colors.text }}
                       >
                         {label}
@@ -1014,7 +1073,7 @@ function TransactionFilterSheet({
                 })}
               </View>
 
-              <Text className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+              <Text className="mb-2 text-base font-bold" style={{ color: colors.text }}>
                 Conta
               </Text>
               <FilterOptionRow
@@ -1033,7 +1092,7 @@ function TransactionFilterSheet({
                 />
               ))}
 
-              <Text className="mb-2 mt-4 text-sm font-bold text-slate-900 dark:text-slate-100">
+              <Text className="mb-2 mt-4 text-base font-bold" style={{ color: colors.text }}>
                 Categoria
               </Text>
               <FilterOptionRow
@@ -1059,7 +1118,7 @@ function TransactionFilterSheet({
                 />
               ))}
 
-              <Text className="mb-2 mt-4 text-sm font-bold text-slate-900 dark:text-slate-100">
+              <Text className="mb-2 mt-4 text-base font-bold" style={{ color: colors.text }}>
                 Ordenar por
               </Text>
               {SORT_FILTERS.map((option) => (
@@ -1072,20 +1131,22 @@ function TransactionFilterSheet({
                 />
               ))}
             </ScrollView>
-            <View className="flex-row gap-3 border-t py-3" style={{ borderColor: colors.border }}>
+            <View className="flex-row gap-3 border-t py-3.5" style={{ borderColor: colors.border }}>
               <Pressable
                 onPress={onReset}
-                className="flex-1 items-center rounded-xl border py-3"
+                className="min-h-[48px] flex-1 items-center justify-center rounded-xl border py-3"
                 style={{ borderColor: colors.border }}
               >
-                <Text className="text-sm font-bold text-slate-600 dark:text-slate-300">Limpar</Text>
+                <Text className="text-base font-bold" style={{ color: colors.text }}>
+                  Limpar
+                </Text>
               </Pressable>
               <Pressable
                 onPress={onClose}
-                className="flex-1 items-center rounded-xl py-3"
+                className="min-h-[48px] flex-1 items-center justify-center rounded-xl py-3"
                 style={{ backgroundColor: colors.primary }}
               >
-                <Text className="text-sm font-bold text-white">Aplicar filtros</Text>
+                <Text className="text-base font-bold text-white">Aplicar filtros</Text>
               </Pressable>
             </View>
           </Animated.View>
@@ -1113,21 +1174,21 @@ function FilterOptionRow({
       onPress={onPress}
       accessibilityRole="button"
       accessibilityState={{ selected }}
-      className="mb-1.5 min-h-12 flex-row items-center rounded-xl px-3"
+      className="mb-1.5 min-h-[52px] flex-row items-center rounded-xl px-3.5"
       style={{ backgroundColor: selected ? `${colors.primary}10` : colors.card }}
     >
       <View
-        className="mr-3 h-2.5 w-2.5 rounded-full"
+        className="mr-3 h-3 w-3 rounded-full"
         style={{ backgroundColor: color ?? (selected ? colors.primary : colors.border) }}
       />
       <Text
-        className="flex-1 text-sm font-medium"
+        className="flex-1 text-base font-medium"
         style={{ color: selected ? colors.primary : colors.text }}
         numberOfLines={1}
       >
         {label}
       </Text>
-      {selected ? <Check size={18} color={colors.primary} /> : null}
+      {selected ? <Check size={19} color={colors.primary} /> : null}
     </Pressable>
   );
 }

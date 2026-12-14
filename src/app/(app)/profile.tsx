@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Pressable,
   ScrollView,
   Text,
@@ -11,6 +10,7 @@ import {
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { ArrowLeft, LogOut, Mail, Save, Trash2, User } from 'lucide-react-native';
+import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 
@@ -29,6 +29,8 @@ function getInitials(fullName: string | null | undefined, email: string | null |
 export default function ProfileScreen() {
   const { user, profile, updateProfileName, signOut, deleteAccount } = useAuth();
   const { colors } = useAppTheme();
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const router = useRouter();
 
   const initialName =
@@ -63,7 +65,11 @@ export default function ProfileScreen() {
     if (savingRef.current || isDeleting) return;
 
     if (trimmedName.length === 0) {
-      Alert.alert('Perfil', 'Informe seu nome para salvar.');
+      showToast({
+        type: 'error',
+        title: 'Nome obrigatório',
+        message: 'Informe seu nome para salvar.',
+      });
       return;
     }
     if (trimmedName === savedName) return;
@@ -72,102 +78,101 @@ export default function ProfileScreen() {
     setSaving(true);
     try {
       await updateProfileName(trimmedName);
-      Alert.alert('Perfil atualizado', 'Seu nome foi salvo com sucesso.');
+      showToast({
+        type: 'success',
+        title: 'Perfil atualizado',
+        message: 'Seu nome foi salvo com sucesso.',
+      });
     } catch (error) {
-      Alert.alert(
-        'Perfil',
-        error instanceof Error ? error.message : 'Não foi possível salvar. Tente novamente.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível salvar',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     } finally {
       savingRef.current = false;
       if (mountedRef.current) setSaving(false);
     }
   }
 
-  function handleConfirmSignOut() {
+  async function handleConfirmSignOut() {
     if (isDeleting) return;
-    Alert.alert(
-      'Sair da conta',
-      'Deseja encerrar sua sessão neste aparelho? Seus dados permanecem salvos na nuvem.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Sair',
-          style: 'destructive',
-          onPress: () => {
-            void signOut();
-          },
-        },
-      ]
-    );
+    const accepted = await confirm({
+      title: 'Sair da conta',
+      message: 'Deseja encerrar sua sessão neste aparelho? Seus dados permanecem salvos na nuvem.',
+      confirmText: 'Sair',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!accepted) return;
+    void signOut();
   }
 
-  function handleConfirmDeleteAccount() {
+  async function handleConfirmDeleteAccount() {
     // Bloqueia cliques duplos / reabertura do fluxo enquanto a exclusão está em andamento.
     if (isDeletingRef.current) return;
 
-    Alert.alert(
-      'Excluir conta permanentemente?',
-      'Todos os dados desta conta serão removidos permanentemente em efeito cascata. Esta ação não poderá ser desfeita.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Continuar',
-          style: 'destructive',
-          onPress: () => {
-            if (isDeletingRef.current) return;
-            Alert.alert(
-              'Confirmação final',
-              'Confirmar a exclusão total da conta e de todos os registros financeiros?',
-              [
-                { text: 'Cancelar', style: 'cancel' },
-                {
-                  text: 'Excluir permanentemente',
-                  style: 'destructive',
-                  onPress: () => {
-                    if (isDeletingRef.current) return;
-                    isDeletingRef.current = true;
-                    setIsDeleting(true);
+    const firstAccepted = await confirm({
+      title: 'Excluir conta permanentemente?',
+      message:
+        'Todos os dados desta conta serão removidos permanentemente em efeito cascata. Esta ação não poderá ser desfeita.',
+      confirmText: 'Continuar',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!firstAccepted || isDeletingRef.current) return;
 
-                    deleteAccount()
-                      .catch((error: unknown) => {
-                        Alert.alert(
-                          'Não foi possível excluir a conta',
-                          error instanceof Error ? error.message : 'Tente novamente.'
-                        );
-                      })
-                      .finally(() => {
-                        isDeletingRef.current = false;
-                        if (mountedRef.current) setIsDeleting(false);
-                      });
-                  },
-                },
-              ]
-            );
-          },
-        },
-      ]
-    );
+    const finalAccepted = await confirm({
+      title: 'Confirmação final',
+      message: 'Confirmar a exclusão total da conta e de todos os registros financeiros?',
+      confirmText: 'Excluir permanentemente',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!finalAccepted || isDeletingRef.current) return;
+
+    isDeletingRef.current = true;
+    setIsDeleting(true);
+
+    try {
+      await deleteAccount();
+    } catch (error: unknown) {
+      showToast({
+        type: 'error',
+        title: 'Não foi possível excluir a conta',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
+    } finally {
+      isDeletingRef.current = false;
+      if (mountedRef.current) setIsDeleting(false);
+    }
   }
 
+  const cardSurfaceStyle = {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+  } as const;
+
   return (
-    <SafeAreaView className="flex-1 bg-background-light dark:bg-background-dark">
-      {/* Barra superior */}
+    <SafeAreaView className="flex-1" style={{ backgroundColor: colors.background }}>
+      {/* Barra superior integrada ao fundo neutro */}
       <View className="flex-row items-center justify-between px-5 py-3">
         <Pressable
           onPress={() => router.back()}
           disabled={isDeleting}
-          className="flex-row items-center gap-1.5 rounded-full bg-card-light px-3 py-2 shadow-xs active:opacity-80 dark:bg-card-dark"
-          style={{ opacity: isDeleting ? 0.5 : 1 }}
+          accessibilityRole="button"
+          accessibilityLabel="Voltar"
+          className="h-12 w-12 items-center justify-center rounded-full active:opacity-80"
+          style={[cardSurfaceStyle, { opacity: isDeleting ? 0.5 : 1 }]}
         >
-          <ArrowLeft size={18} color={colors.primary} />
-          <Text className="text-sm font-semibold text-primary dark:text-primary-light">
-            Voltar
-          </Text>
+          <ArrowLeft size={22} color={colors.text} />
         </Pressable>
 
-        <Text className="text-lg font-bold text-slate-900 dark:text-slate-100">Perfil</Text>
-        <View className="w-16" />
+        <Text className="text-2xl font-extrabold" style={{ color: colors.text }}>
+          Perfil
+        </Text>
+        <View className="w-12" />
       </View>
 
       <ScrollView
@@ -179,28 +184,31 @@ export default function ProfileScreen() {
           <View className="mb-3 h-24 w-24 items-center justify-center rounded-full bg-primary shadow-md">
             <Text className="text-3xl font-extrabold text-white">{initials}</Text>
           </View>
-          <Text className="text-xl font-bold text-slate-900 dark:text-slate-100">
+          <Text className="text-xl font-bold" style={{ color: colors.text }}>
             {trimmedName || 'Usuário MobFinance'}
           </Text>
-          <Text className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
+          <Text className="mt-1 text-base" style={{ color: colors.textMuted }}>
             {user?.email ?? ''}
           </Text>
         </View>
 
         {/* Edição de Nome e Visualização de E-mail */}
-        <View
-          className="mb-6 rounded-3xl bg-card-light p-5 shadow-sm dark:bg-card-dark"
-          style={{ borderWidth: 1, borderColor: colors.border }}
-        >
-          <Text className="mb-4 text-base font-bold text-slate-900 dark:text-slate-100">
+        <View className="mb-6 rounded-3xl p-5" style={cardSurfaceStyle}>
+          <Text className="mb-4 text-lg font-bold" style={{ color: colors.text }}>
             Dados da Conta
           </Text>
 
-          <Text className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          <Text
+            className="mb-2 text-xs font-bold uppercase tracking-wider"
+            style={{ color: colors.textMuted }}
+          >
             Nome de exibição
           </Text>
-          <View className="mb-4 flex-row items-center rounded-2xl border border-slate-200 bg-background-light px-4 py-3 dark:border-slate-700 dark:bg-background-dark">
-            <User size={18} color={colors.textMuted} />
+          <View
+            className="mb-4 min-h-[54px] flex-row items-center rounded-2xl border px-4 py-3"
+            style={{ borderColor: colors.border, backgroundColor: colors.background }}
+          >
+            <User size={20} color={colors.textMuted} />
             <TextInput
               value={fullName}
               onChangeText={setFullName}
@@ -210,16 +218,23 @@ export default function ProfileScreen() {
               editable={!isDeleting}
               returnKeyType="done"
               onSubmitEditing={() => void handleSaveName()}
-              className="ml-3 flex-1 text-base text-slate-900 dark:text-slate-100"
+              className="ml-3 flex-1 text-base"
+              style={{ color: colors.text }}
             />
           </View>
 
-          <Text className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          <Text
+            className="mb-2 text-xs font-bold uppercase tracking-wider"
+            style={{ color: colors.textMuted }}
+          >
             E-mail cadastrado
           </Text>
-          <View className="mb-5 flex-row items-center rounded-2xl border border-slate-200 bg-background-light/60 px-4 py-3 opacity-80 dark:border-slate-700 dark:bg-background-dark/60">
-            <Mail size={18} color={colors.textMuted} />
-            <Text className="ml-3 flex-1 text-base text-slate-600 dark:text-slate-300">
+          <View
+            className="mb-5 min-h-[54px] flex-row items-center rounded-2xl border px-4 py-3 opacity-80"
+            style={{ borderColor: colors.border, backgroundColor: colors.background }}
+          >
+            <Mail size={20} color={colors.textMuted} />
+            <Text className="ml-3 flex-1 text-base" style={{ color: colors.textMuted }}>
               {user?.email ?? 'Sem e-mail'}
             </Text>
           </View>
@@ -228,7 +243,7 @@ export default function ProfileScreen() {
             onPress={() => void handleSaveName()}
             disabled={!canSaveName}
             accessibilityState={{ disabled: !canSaveName }}
-            className={`flex-row items-center justify-center gap-2 rounded-2xl py-3.5 ${
+            className={`min-h-[54px] flex-row items-center justify-center gap-2 rounded-2xl py-4 ${
               canSaveName ? 'bg-primary active:opacity-85' : 'bg-slate-300 dark:bg-slate-700'
             }`}
           >
@@ -236,9 +251,9 @@ export default function ProfileScreen() {
               <ActivityIndicator color="#FFFFFF" />
             ) : (
               <>
-                <Save size={18} color={canSaveName ? '#FFFFFF' : colors.textMuted} />
+                <Save size={20} color={canSaveName ? '#FFFFFF' : colors.textMuted} />
                 <Text
-                  className={`text-sm font-bold ${
+                  className={`text-base font-bold ${
                     canSaveName ? 'text-white' : 'text-slate-500 dark:text-slate-400'
                   }`}
                 >
@@ -251,30 +266,30 @@ export default function ProfileScreen() {
 
         {/* Botão de Sair */}
         <Pressable
-          onPress={handleConfirmSignOut}
+          onPress={() => void handleConfirmSignOut()}
           disabled={isDeleting}
-          className="flex-row items-center justify-center gap-2 rounded-2xl border border-expense/30 bg-expense/10 py-4 active:opacity-80"
+          className="min-h-[54px] flex-row items-center justify-center gap-2 rounded-2xl border border-expense/30 bg-expense/10 py-4 active:opacity-80"
           style={{ opacity: isDeleting ? 0.5 : 1 }}
         >
-          <LogOut size={18} color={colors.expense} />
-          <Text className="text-sm font-bold text-expense">Sair da conta</Text>
+          <LogOut size={20} color={colors.expense} />
+          <Text className="text-base font-bold text-expense">Sair da conta</Text>
         </Pressable>
         <Pressable
-          onPress={handleConfirmDeleteAccount}
+          onPress={() => void handleConfirmDeleteAccount()}
           disabled={isDeleting}
           accessibilityState={{ disabled: isDeleting, busy: isDeleting }}
-          className="mt-3 flex-row items-center justify-center gap-2 rounded-2xl bg-expense py-4 active:opacity-80"
+          className="mt-3 min-h-[54px] flex-row items-center justify-center gap-2 rounded-2xl bg-expense py-4 active:opacity-80"
           style={{ opacity: isDeleting ? 0.8 : 1 }}
         >
           {isDeleting ? (
             <>
               <ActivityIndicator color="#FFFFFF" />
-              <Text className="text-sm font-bold text-white">Excluindo conta...</Text>
+              <Text className="text-base font-bold text-white">Excluindo conta...</Text>
             </>
           ) : (
             <>
-              <Trash2 size={18} color="#FFFFFF" />
-              <Text className="text-sm font-bold text-white">Excluir conta permanentemente</Text>
+              <Trash2 size={20} color="#FFFFFF" />
+              <Text className="text-base font-bold text-white">Excluir conta permanentemente</Text>
             </>
           )}
         </Pressable>

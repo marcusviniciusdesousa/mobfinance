@@ -2,7 +2,6 @@ import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -22,7 +21,12 @@ import {
   toggleArchiveCategory,
   updateCategory,
 } from '@/services/supabaseRepository';
-import { getCategoryIcon } from '@/constants/categoryIcons';
+import {
+  CATEGORY_ICON_NAMES,
+  ENTITY_COLOR_PALETTE,
+  getCategoryIcon,
+} from '@/constants/categoryIcons';
+import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type { Category } from '@/types/database';
@@ -38,47 +42,6 @@ const ACTIVE_TAB_SHADOW = {
   shadowRadius: 3,
   elevation: 2,
 };
-
-const CATEGORY_COLORS = [
-  '#E53935',
-  '#F4511E',
-  '#FB8C00',
-  '#F9A825',
-  '#7CB342',
-  '#43A047',
-  '#00897B',
-  '#00ACC1',
-  '#1E88E5',
-  '#3949AB',
-  '#7E57C2',
-  '#8D6E63',
-];
-
-// Nomes das opções do seletor; a resolução do componente vem de `@/constants/categoryIcons`.
-const CATEGORY_ICON_NAMES = [
-  'Utensils',
-  'Car',
-  'Home',
-  'ShoppingBag',
-  'HeartPulse',
-  'GraduationCap',
-  'Gamepad2',
-  'Plane',
-  'Zap',
-  'Wifi',
-  'Smartphone',
-  'Briefcase',
-  'DollarSign',
-  'Gift',
-  'PiggyBank',
-  'TrendingUp',
-  'Wallet',
-  'CreditCard',
-  'Coffee',
-  'Dumbbell',
-  'Wrench',
-  'Tag',
-];
 
 const TAB_OPTIONS: { label: string; value: CategoryTab }[] = [
   { label: 'Despesas', value: 'expense' },
@@ -100,6 +63,9 @@ export default function CategoriesScreen() {
   const userId = user?.id;
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
+  const { showToast } = useToast();
+  const confirm = useConfirm();
+
   const [tab, setTab] = useState<CategoryTab>('expense');
   const [query, setQuery] = useState('');
   const [allCategories, setAllCategories] = useState<Category[]>([]);
@@ -113,7 +79,6 @@ export default function CategoriesScreen() {
   const categoryType: CategoryType = tab === 'income' ? 'income' : 'expense';
   const archivedView = tab === 'archived';
 
-  // Carrega TODAS as categorias uma única vez (foco / reload); as abas filtram em memória.
   const loadCategories = useCallback(
     async (mode: LoadMode = 'initial') => {
       if (!userId) {
@@ -132,16 +97,17 @@ export default function CategoriesScreen() {
       } catch (error) {
         setAllCategories([]);
         setLoadError('Não foi possível carregar as categorias. Tente novamente.');
-        Alert.alert(
-          'Erro ao carregar categorias',
-          error instanceof Error ? error.message : 'Tente novamente.'
-        );
+        showToast({
+          type: 'error',
+          title: 'Erro ao carregar categorias',
+          message: error instanceof Error ? error.message : 'Tente novamente.',
+        });
       } finally {
         setIsLoading(false);
         setRefreshing(false);
       }
     },
-    [userId]
+    [showToast, userId]
   );
 
   useFocusEffect(
@@ -159,9 +125,12 @@ export default function CategoriesScreen() {
       tab === 'archived'
         ? allCategories.filter((category) => category.is_archived)
         : allCategories.filter((category) => !category.is_archived && category.type === tab);
+    const sorted = [...base].sort((a, b) =>
+      a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' })
+    );
     const normalizedQuery = normalizeText(query.trim());
-    if (!normalizedQuery) return base;
-    return base.filter((category) => normalizeText(category.name).includes(normalizedQuery));
+    if (!normalizedQuery) return sorted;
+    return sorted.filter((category) => normalizeText(category.name).includes(normalizedQuery));
   }, [allCategories, tab, query]);
 
   const hasSearch = query.trim().length > 0;
@@ -175,7 +144,11 @@ export default function CategoriesScreen() {
   async function saveCategory(values: CategoryForm): Promise<boolean> {
     if (!user?.id) return false;
     if (!values.name.trim()) {
-      Alert.alert('Nome obrigatório', 'Informe o nome da categoria.');
+      showToast({
+        type: 'error',
+        title: 'Nome obrigatório',
+        message: 'Informe o nome da categoria.',
+      });
       return false;
     }
     try {
@@ -197,74 +170,85 @@ export default function CategoriesScreen() {
           color: values.color,
         });
       }
+      const wasEditing = Boolean(editingCategory);
       closeEditor();
       await loadCategories('silent');
+      showToast({
+        type: 'success',
+        title: wasEditing ? 'Categoria atualizada' : 'Categoria criada',
+      });
       return true;
     } catch (error) {
-      Alert.alert(
-        'Não foi possível salvar',
-        error instanceof Error ? error.message : 'Tente novamente.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível salvar',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
       return false;
     }
   }
 
-  function confirmArchive(category: Category) {
+  async function confirmArchive(category: Category) {
     const archive = !category.is_archived;
-    Alert.alert(
-      archive ? 'Arquivar categoria?' : 'Desarquivar categoria?',
-      archive
+    const confirmed = await confirm({
+      title: archive ? 'Arquivar categoria?' : 'Desarquivar categoria?',
+      message: archive
         ? 'A categoria deixará de aparecer nas opções de novos lançamentos.'
         : 'A categoria voltará a aparecer nos lançamentos.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: archive ? 'Arquivar' : 'Desarquivar',
-          onPress: async () => {
-            if (!user?.id) return;
-            try {
-              await toggleArchiveCategory(category.id, user.id, archive);
-              await loadCategories('silent');
-            } catch (error) {
-              Alert.alert(
-                'Não foi possível atualizar a categoria',
-                error instanceof Error ? error.message : 'Tente novamente.'
-              );
-            }
-          },
-        },
-      ]
-    );
+      confirmText: archive ? 'Arquivar' : 'Desarquivar',
+    });
+    if (!confirmed || !user?.id) return;
+
+    try {
+      await toggleArchiveCategory(category.id, user.id, archive);
+      await loadCategories('silent');
+      showToast({
+        type: 'success',
+        title: archive ? 'Categoria arquivada' : 'Categoria restaurada',
+      });
+    } catch (error) {
+      showToast({
+        type: 'error',
+        title: 'Não foi possível atualizar a categoria',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
+    }
   }
 
   return (
-    <SafeAreaView className="flex-1 bg-background-light dark:bg-background-dark" edges={[]}>
+    <SafeAreaView className="flex-1" style={{ backgroundColor: colors.background }} edges={[]}>
       <View
-        className="flex-row items-center justify-between bg-primary px-4 pb-5"
-        style={{ paddingTop: Math.max(insets.top, 20) + 10 }}
+        className="flex-row items-center justify-between px-5 pb-3"
+        style={{ paddingTop: Math.max(insets.top, 20) + 8 }}
       >
         <Pressable
           onPress={() => router.back()}
           accessibilityLabel="Voltar"
-          className="h-10 w-10 items-center justify-center rounded-full bg-white/15"
+          className="h-11 w-11 items-center justify-center rounded-full"
+          style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
         >
-          <ArrowLeft size={20} color="#FFFFFF" />
+          <ArrowLeft size={21} color={colors.text} />
         </Pressable>
-        <Text className="text-xl font-extrabold text-white">Categorias</Text>
+        <Text className="text-xl font-extrabold" style={{ color: colors.text }}>
+          Categorias
+        </Text>
         <Pressable
           onPress={() => {
             if (archivedView) setTab('expense');
             setCreating(true);
           }}
           accessibilityLabel="Adicionar categoria"
-          className="h-10 w-10 items-center justify-center rounded-full bg-white/15"
+          className="h-11 w-11 items-center justify-center rounded-full bg-primary"
         >
           <Plus size={22} color="#FFFFFF" />
         </Pressable>
       </View>
 
-      <View className="px-5 pt-5">
-        <View className="flex-row rounded-2xl bg-slate-100 p-1 dark:bg-slate-800">
+      <View className="px-5 pt-3">
+        <View
+          className="flex-row rounded-2xl p-1"
+          style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
+        >
           {TAB_OPTIONS.map((option) => {
             const selected = tab === option.value;
             return (
@@ -273,16 +257,14 @@ export default function CategoriesScreen() {
                 onPress={() => setTab(option.value)}
                 accessibilityRole="tab"
                 accessibilityState={{ selected }}
-                className={`flex-1 items-center rounded-xl py-3 ${
-                  selected ? 'bg-card-light dark:bg-card-dark' : ''
+                className={`min-h-[44px] flex-1 items-center justify-center rounded-xl py-2.5 ${
+                  selected ? 'bg-primary' : ''
                 }`}
                 style={selected ? ACTIVE_TAB_SHADOW : undefined}
               >
                 <Text
                   className={`text-sm font-bold ${
-                    selected
-                      ? 'text-primary dark:text-primary-light'
-                      : 'text-slate-500 dark:text-slate-400'
+                    selected ? 'text-white' : 'text-slate-500 dark:text-slate-400'
                   }`}
                 >
                   {option.label}
@@ -292,8 +274,11 @@ export default function CategoriesScreen() {
           })}
         </View>
 
-        <View className="mt-3 h-12 flex-row items-center rounded-2xl border border-slate-200 bg-card-light px-4 dark:border-slate-700 dark:bg-card-dark">
-          <Search size={18} color={colors.textMuted} />
+        <View
+          className="mt-3 h-13 flex-row items-center rounded-2xl border px-4"
+          style={{ backgroundColor: colors.card, borderColor: colors.border }}
+        >
+          <Search size={19} color={colors.textMuted} />
           <TextInput
             value={query}
             onChangeText={setQuery}
@@ -302,11 +287,12 @@ export default function CategoriesScreen() {
             accessibilityLabel="Buscar categoria"
             autoCorrect={false}
             returnKeyType="search"
-            className="flex-1 px-3 text-sm text-slate-900 dark:text-slate-100"
+            style={{ color: colors.text }}
+            className="flex-1 px-3 text-base"
           />
           {hasSearch ? (
             <Pressable onPress={() => setQuery('')} accessibilityLabel="Limpar busca" hitSlop={8}>
-              <X size={17} color={colors.textMuted} />
+              <X size={18} color={colors.textMuted} />
             </Pressable>
           ) : null}
         </View>
@@ -331,11 +317,14 @@ export default function CategoriesScreen() {
             <ActivityIndicator color={colors.primary} />
           </View>
         ) : loadError ? (
-          <View className="items-center rounded-3xl bg-card-light px-5 py-8 dark:bg-card-dark">
-            <Text className="text-center text-sm font-medium text-expense">{loadError}</Text>
+          <View
+            className="items-center rounded-3xl px-5 py-8"
+            style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
+          >
+            <Text className="text-center text-base font-medium text-expense">{loadError}</Text>
             <Pressable
               onPress={() => void loadCategories('initial')}
-              className="mt-4 rounded-full bg-primary/10 px-4 py-2"
+              className="mt-4 rounded-full bg-primary/10 px-5 py-2.5"
             >
               <Text className="text-sm font-bold text-primary dark:text-primary-light">
                 Tentar novamente
@@ -347,25 +336,26 @@ export default function CategoriesScreen() {
             onPress={() => {
               if (!archivedView && !hasSearch) setCreating(true);
             }}
-            className="items-center rounded-3xl border border-dashed border-slate-300 bg-card-light px-6 py-9 dark:border-slate-700 dark:bg-card-dark"
+            className="items-center rounded-3xl border border-dashed px-6 py-9"
+            style={{ backgroundColor: colors.card, borderColor: colors.border }}
           >
-            <View className="mb-3 h-12 w-12 items-center justify-center rounded-full bg-primary/10">
+            <View className="mb-3 h-13 w-13 items-center justify-center rounded-full bg-primary/10">
               {hasSearch ? (
-                <Search size={22} color={colors.primary} />
+                <Search size={24} color={colors.primary} />
               ) : archivedView ? (
-                <Archive size={22} color={colors.primary} />
+                <Archive size={24} color={colors.primary} />
               ) : (
-                <Plus size={22} color={colors.primary} />
+                <Plus size={24} color={colors.primary} />
               )}
             </View>
-            <Text className="text-center text-base font-bold text-slate-900 dark:text-slate-100">
+            <Text className="text-center text-lg font-bold text-slate-900 dark:text-slate-100">
               {hasSearch
                 ? 'Nenhuma categoria encontrada'
                 : archivedView
                   ? 'Nenhuma categoria arquivada'
                   : 'Nenhuma categoria cadastrada'}
             </Text>
-            <Text className="mt-1 text-center text-xs text-slate-500 dark:text-slate-400">
+            <Text className="mt-1 text-center text-sm text-slate-500 dark:text-slate-400">
               {hasSearch
                 ? 'Tente buscar por outro nome.'
                 : archivedView
@@ -376,8 +366,9 @@ export default function CategoriesScreen() {
         ) : (
           <CategoryList
             categories={visibleCategories}
+            colors={colors}
             onEdit={setEditingCategory}
-            onArchive={confirmArchive}
+            onArchive={(cat) => void confirmArchive(cat)}
           />
         )}
       </ScrollView>
@@ -387,7 +378,7 @@ export default function CategoriesScreen() {
           key={editingCategory ? `edit-${editingCategory.id}` : `new-${categoryType}`}
           visible
           initialCategory={editingCategory}
-          defaultColor={CATEGORY_COLORS[categoryType === 'expense' ? 0 : 5]}
+          defaultColor={ENTITY_COLOR_PALETTE[categoryType === 'expense' ? 0 : 7]}
           onClose={closeEditor}
           onSave={saveCategory}
         />
@@ -398,10 +389,12 @@ export default function CategoriesScreen() {
 
 function CategoryList({
   categories,
+  colors,
   onEdit,
   onArchive,
 }: {
   categories: Category[];
+  colors: ReturnType<typeof useAppTheme>['colors'];
   onEdit: (category: Category) => void;
   onArchive: (category: Category) => void;
 }) {
@@ -412,24 +405,28 @@ function CategoryList({
         return (
           <View
             key={category.id}
-            className="min-h-[66px] rounded-2xl border border-slate-100 bg-card-light p-3 dark:border-slate-700 dark:bg-card-dark"
+            className="min-h-[72px] rounded-2xl border p-4"
+            style={{ backgroundColor: colors.card, borderColor: colors.border }}
           >
             <View className="flex-row items-center">
               <View
-                className="h-[46px] w-[46px] items-center justify-center rounded-full"
+                className="h-12 w-12 items-center justify-center rounded-full"
                 style={{ backgroundColor: `${category.color}20` }}
               >
-                {React.createElement(Icon, { size: 21, color: category.color, strokeWidth: 2 })}
+                {React.createElement(Icon, { size: 22, color: category.color, strokeWidth: 2 })}
               </View>
               <View className="ml-3 flex-1">
                 <Text
-                  className="text-base font-semibold text-slate-900 dark:text-slate-100"
+                  className="text-base font-bold text-slate-900 dark:text-slate-100"
                   numberOfLines={1}
                 >
                   {category.name}
                 </Text>
-                <View className="mt-1 self-start rounded-full bg-slate-100 px-2 py-0.5 dark:bg-slate-700">
-                  <Text className="text-[10px] font-bold text-slate-600 dark:text-slate-300">
+                <View
+                  className="mt-1 self-start rounded-full px-2.5 py-0.5"
+                  style={{ backgroundColor: colors.background }}
+                >
+                  <Text className="text-xs font-bold text-slate-600 dark:text-slate-300">
                     {category.type === 'income' ? 'Receita' : 'Despesa'}
                   </Text>
                 </View>
@@ -440,19 +437,20 @@ function CategoryList({
                 onPress={() => onEdit(category)}
                 accessibilityRole="button"
                 accessibilityLabel={`Editar ${category.name}`}
-                className="min-h-10 flex-1 flex-row items-center justify-center gap-1.5 rounded-xl bg-primary/10 px-2"
+                className="min-h-11 flex-1 flex-row items-center justify-center gap-1.5 rounded-xl bg-primary/10 px-2"
               >
-                <Pencil size={14} color="#5E35B1" />
-                <Text className="text-xs font-bold text-primary dark:text-primary-light">Editar</Text>
+                <Pencil size={15} color={colors.primary} />
+                <Text className="text-sm font-bold text-primary dark:text-primary-light">Editar</Text>
               </Pressable>
               <Pressable
                 onPress={() => onArchive(category)}
                 accessibilityRole="button"
                 accessibilityLabel={`${category.is_archived ? 'Restaurar' : 'Arquivar'} ${category.name}`}
-                className="min-h-10 flex-1 flex-row items-center justify-center gap-1.5 rounded-xl bg-slate-100 px-2 dark:bg-slate-700"
+                className="min-h-11 flex-1 flex-row items-center justify-center gap-1.5 rounded-xl px-2"
+                style={{ backgroundColor: colors.background }}
               >
-                <Archive size={14} color="#64748B" />
-                <Text className="text-xs font-bold text-slate-600 dark:text-slate-200">
+                <Archive size={15} color={colors.textMuted} />
+                <Text className="text-sm font-bold text-slate-600 dark:text-slate-200">
                   {category.is_archived ? 'Restaurar' : 'Arquivar'}
                 </Text>
               </Pressable>
@@ -484,8 +482,9 @@ function CategoryEditorModal({
   const [isSaving, setIsSaving] = useState(false);
 
   const PreviewIcon = getCategoryIcon(icon);
-  // Mantém o ícone atual visível mesmo que ele não esteja na grade padrão.
-  const iconNames = CATEGORY_ICON_NAMES.includes(icon) ? CATEGORY_ICON_NAMES : [icon, ...CATEGORY_ICON_NAMES];
+  const iconNames = CATEGORY_ICON_NAMES.includes(icon)
+    ? CATEGORY_ICON_NAMES
+    : [icon, ...CATEGORY_ICON_NAMES];
 
   async function handleSave() {
     if (isSaving) return;
@@ -500,12 +499,13 @@ function CategoryEditorModal({
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <KeyboardAvoidingView
-        className="flex-1 justify-end bg-black/55"
+        className="flex-1 justify-end bg-black/65"
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         <Pressable className="flex-1" onPress={onClose} />
         <SafeAreaView
-          className="max-h-[90%] rounded-t-3xl bg-background-light px-5 pt-5 dark:bg-background-dark"
+          className="max-h-[90%] rounded-t-3xl px-5 pt-5"
+          style={{ backgroundColor: colors.background }}
           edges={['bottom']}
         >
           <ScrollView
@@ -515,26 +515,26 @@ function CategoryEditorModal({
           >
             <View className="mb-5 flex-row items-center gap-3">
               <View
-                className="h-11 w-11 items-center justify-center rounded-full"
+                className="h-12 w-12 items-center justify-center rounded-full"
                 style={{ backgroundColor: color }}
               >
                 {React.createElement(PreviewIcon, {
-                  size: 20,
+                  size: 22,
                   color: '#FFFFFF',
                   strokeWidth: 2,
                 })}
               </View>
               <View>
-                <Text className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                <Text className="text-xl font-bold text-slate-900 dark:text-slate-100">
                   {initialCategory ? 'Editar categoria' : 'Nova categoria'}
                 </Text>
-                <Text className="text-xs text-slate-500 dark:text-slate-400">
+                <Text className="text-sm text-slate-500 dark:text-slate-400">
                   Personalize o nome, a cor e o ícone
                 </Text>
               </View>
             </View>
 
-            <Text className="mb-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+            <Text className="mb-1.5 text-sm font-semibold text-slate-500 dark:text-slate-400">
               Nome da categoria
             </Text>
             <TextInput
@@ -543,30 +543,35 @@ function CategoryEditorModal({
               placeholder="Ex.: Alimentação"
               placeholderTextColor={colors.textMuted}
               accessibilityLabel="Nome da categoria"
-              className="mb-5 h-12 rounded-2xl border border-slate-200 bg-card-light px-4 text-sm text-slate-900 dark:border-slate-700 dark:bg-card-dark dark:text-slate-100"
+              style={{
+                backgroundColor: colors.card,
+                borderColor: colors.border,
+                color: colors.text,
+              }}
+              className="mb-5 h-14 rounded-2xl border px-4 text-base"
             />
 
-            <Text className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
-              Cor
+            <Text className="mb-2 text-sm font-semibold text-slate-500 dark:text-slate-400">
+              Cor ({ENTITY_COLOR_PALETTE.length} opções)
             </Text>
-            <View className="mb-5 flex-row flex-wrap gap-3">
-              {CATEGORY_COLORS.map((item) => (
+            <View className="mb-5 flex-row flex-wrap gap-2.5">
+              {ENTITY_COLOR_PALETTE.map((item) => (
                 <Pressable
                   key={item}
                   onPress={() => setColor(item)}
                   accessibilityLabel={`Selecionar cor ${item}`}
-                  className={`h-9 w-9 items-center justify-center rounded-full ${
+                  className={`h-10 w-10 items-center justify-center rounded-full ${
                     color === item ? 'border-2 border-slate-900 dark:border-white' : ''
                   }`}
                   style={{ backgroundColor: item }}
                 >
-                  {color === item ? <View className="h-2 w-2 rounded-full bg-white" /> : null}
+                  {color === item ? <View className="h-2.5 w-2.5 rounded-full bg-white" /> : null}
                 </Pressable>
               ))}
             </View>
 
-            <Text className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
-              Ícone
+            <Text className="mb-2 text-sm font-semibold text-slate-500 dark:text-slate-400">
+              Ícone ({iconNames.length} opções)
             </Text>
             <View className="mb-5 flex-row flex-wrap justify-between gap-y-2">
               {iconNames.map((iconName) => {
@@ -577,12 +582,11 @@ function CategoryEditorModal({
                     key={iconName}
                     onPress={() => setIcon(iconName)}
                     accessibilityLabel={`Selecionar ícone ${iconName}`}
-                    className={`h-12 w-[22%] items-center justify-center rounded-xl ${
-                      selected ? 'bg-primary' : 'bg-card-light dark:bg-card-dark'
-                    }`}
+                    className="h-13 w-[22%] items-center justify-center rounded-xl"
+                    style={{ backgroundColor: selected ? colors.primary : colors.card }}
                   >
                     {React.createElement(OptionIcon, {
-                      size: 20,
+                      size: 21,
                       color: selected ? '#FFFFFF' : colors.textMuted,
                       strokeWidth: 2,
                     })}
@@ -594,9 +598,9 @@ function CategoryEditorModal({
             <Pressable
               onPress={() => void handleSave()}
               disabled={isSaving}
-              className="items-center rounded-2xl bg-primary py-3.5 active:opacity-80"
+              className="items-center rounded-2xl bg-primary py-4 active:opacity-80"
             >
-              <Text className="text-sm font-bold text-white">
+              <Text className="text-base font-bold text-white">
                 {isSaving ? 'Salvando...' : initialCategory ? 'Salvar alterações' : 'Criar categoria'}
               </Text>
             </Pressable>

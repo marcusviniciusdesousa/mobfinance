@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Modal,
   Pressable,
   ScrollView,
@@ -29,6 +28,7 @@ import {
   Upload,
   X,
 } from 'lucide-react-native';
+import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
 import { PatternLockGrid } from '@/components/security/PatternLockGrid';
 import { PinPad } from '@/components/security/PinPad';
 import { useAuth } from '@/services/auth/AuthProvider';
@@ -85,6 +85,8 @@ export default function SettingsScreen() {
   const hasPin = lockMethod === 'pin';
   const hasPattern = lockMethod === 'pattern';
   const { themeMode, setThemeMode, colors } = useAppTheme();
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const router = useRouter();
   const params = useLocalSearchParams<{ action?: string }>();
   const handledActionRef = useRef<string | null>(null);
@@ -139,22 +141,21 @@ export default function SettingsScreen() {
 
       notifyDataChanged();
 
-      Alert.alert(
-        'Importação concluída!',
-        `Importadas: ${summary.importedCount} transações\n` +
-          `Linhas ignoradas (inválidas): ${summary.skippedCount}\n` +
-          `Contas criadas: ${summary.createdAccounts}\n` +
-          `Categorias criadas: ${summary.createdCategories}`
-      );
+      showToast({
+        type: 'success',
+        title: 'Importação concluída!',
+        message: `${summary.importedCount} transações importadas (${summary.createdAccounts} contas e ${summary.createdCategories} categorias criadas; ${summary.skippedCount} ignoradas).`,
+      });
     } catch (err) {
-      Alert.alert(
-        'Erro ao importar CSV',
-        err instanceof Error ? err.message : 'Não foi possível ler o arquivo selecionado.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Erro ao importar CSV',
+        message: err instanceof Error ? err.message : 'Não foi possível ler o arquivo selecionado.',
+      });
     } finally {
       setMigratingAction(null);
     }
-  }, [user?.id]);
+  }, [showToast, user?.id]);
 
   const handleExportBackup = useCallback(async () => {
     if (!user?.id) return;
@@ -162,14 +163,15 @@ export default function SettingsScreen() {
     try {
       await exportFullBackupFile(user.id);
     } catch (err) {
-      Alert.alert(
-        'Erro ao exportar backup',
-        err instanceof Error ? err.message : 'Não foi possível gerar o arquivo de backup.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Erro ao exportar backup',
+        message: err instanceof Error ? err.message : 'Não foi possível gerar o arquivo de backup.',
+      });
     } finally {
       setMigratingAction(null);
     }
-  }, [user?.id]);
+  }, [showToast, user?.id]);
 
   useEffect(() => {
     const action = typeof params.action === 'string' ? params.action : null;
@@ -194,21 +196,27 @@ export default function SettingsScreen() {
 
   async function handleToggleBiometric() {
     if (!lockSettings.biometricEnabled && biometricStatus !== 'available') {
-      Alert.alert(
-        'Biometria',
-        biometricStatus === 'not_enrolled'
-          ? 'Cadastre uma digital ou reconhecimento facial nas configurações do aparelho para usar este recurso.'
-          : biometricStatus === 'checking'
-            ? 'Verificando a disponibilidade da biometria. Tente novamente em instantes.'
-            : 'Este aparelho não possui hardware de biometria compatível.'
-      );
+      showToast({
+        type: 'info',
+        title: 'Biometria',
+        message:
+          biometricStatus === 'not_enrolled'
+            ? 'Cadastre uma digital ou reconhecimento facial nas configurações do aparelho para usar este recurso.'
+            : biometricStatus === 'checking'
+              ? 'Verificando a disponibilidade da biometria. Tente novamente em instantes.'
+              : 'Este aparelho não possui hardware de biometria compatível.',
+      });
       return;
     }
 
     try {
       await updateBiometricLock(!lockSettings.biometricEnabled);
     } catch (error) {
-      Alert.alert('Biometria', error instanceof Error ? error.message : 'Tente novamente.');
+      showToast({
+        type: 'error',
+        title: 'Biometria',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     }
   }
 
@@ -216,11 +224,16 @@ export default function SettingsScreen() {
     if (method === 'none') {
       try {
         await disableAppLock();
+        showToast({
+          type: 'success',
+          title: 'Bloqueio desativado',
+        });
       } catch (error) {
-        Alert.alert(
-          'Não foi possível desativar o bloqueio',
-          error instanceof Error ? error.message : 'Tente novamente.'
-        );
+        showToast({
+          type: 'error',
+          title: 'Não foi possível desativar o bloqueio',
+          message: error instanceof Error ? error.message : 'Tente novamente.',
+        });
       }
       return;
     }
@@ -276,10 +289,18 @@ export default function SettingsScreen() {
     try {
       await configurePinLock(pin, lockSettings.biometricEnabled);
       setPinModalVisible(false);
-      Alert.alert('PIN configurado', `Bloqueio por PIN de ${pin.length} dígitos ativado.`);
+      showToast({
+        type: 'success',
+        title: 'PIN configurado',
+        message: `Bloqueio por PIN de ${pin.length} dígitos ativado.`,
+      });
     } catch (error) {
       setPinModalVisible(false);
-      Alert.alert('Erro ao salvar PIN', error instanceof Error ? error.message : 'Tente novamente.');
+      showToast({
+        type: 'error',
+        title: 'Erro ao salvar PIN',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     }
   }
 
@@ -312,90 +333,91 @@ export default function SettingsScreen() {
     try {
       await configurePatternLock(pattern, lockSettings.biometricEnabled);
       setPatternModalVisible(false);
-      Alert.alert('Padrão configurado', 'Bloqueio por desenho na grade 3x3 ativado.');
+      showToast({
+        type: 'success',
+        title: 'Padrão configurado',
+        message: 'Bloqueio por desenho na grade 3x3 ativado.',
+      });
     } catch (error) {
       setPatternModalVisible(false);
-      Alert.alert('Erro ao salvar padrão', error instanceof Error ? error.message : 'Tente novamente.');
+      showToast({
+        type: 'error',
+        title: 'Erro ao salvar padrão',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     }
   }
 
   async function handleRestoreBackup() {
     if (!user?.id) return;
-    Alert.alert(
-      'Restaurar Backup Completo',
-      'Os registros do arquivo de backup serão mesclados/atualizados na sua conta na nuvem. Deseja continuar?',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Selecionar arquivo',
-          onPress: async () => {
-            setMigratingAction('restore');
-            try {
-              const summary = await pickAndRestoreFullBackup(user.id);
-              if (!summary) return;
+    const accepted = await confirm({
+      title: 'Restaurar Backup Completo',
+      message:
+        'Os registros do arquivo de backup serão mesclados/atualizados na sua conta na nuvem. Deseja continuar?',
+      confirmText: 'Selecionar arquivo',
+      cancelText: 'Cancelar',
+    });
+    if (!accepted) return;
 
-              notifyDataChanged();
+    setMigratingAction('restore');
+    try {
+      const summary = await pickAndRestoreFullBackup(user.id);
+      if (!summary) return;
 
-              Alert.alert(
-                'Backup restaurado!',
-                `Contas: ${summary.accountsCount} • Categorias: ${summary.categoriesCount}\n` +
-                  `Transações: ${summary.transactionsCount} • Cartões: ${summary.cardsCount}\n` +
-                  `Compras no cartão: ${summary.cardTransactionsCount} • Orçamentos: ${summary.budgetsCount}\n` +
-                  `Objetivos: ${summary.goalsCount}`
-              );
-            } catch (err) {
-              Alert.alert(
-                'Erro na restauração',
-                err instanceof Error ? err.message : 'Arquivo de backup inválido.'
-              );
-            } finally {
-              setMigratingAction(null);
-            }
-          },
-        },
-      ]
-    );
+      notifyDataChanged();
+
+      showToast({
+        type: 'success',
+        title: 'Backup restaurado!',
+        message: `${summary.accountsCount} contas, ${summary.categoriesCount} categorias, ${summary.transactionsCount} transações e ${summary.cardsCount} cartões restaurados.`,
+      });
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'Erro na restauração',
+        message: err instanceof Error ? err.message : 'Arquivo de backup inválido.',
+      });
+    } finally {
+      setMigratingAction(null);
+    }
   }
 
-  function handleClearAllRecords() {
+  async function handleClearAllRecords() {
     if (!user?.id || clearingRecords) return;
     const currentUserId = user.id;
 
-    Alert.alert(
-      'Limpar todos os registros?',
-      'Todos os lançamentos, contas, cartões, faturas, categorias, metas, orçamentos e marcadores serão removidos permanentemente da nuvem, deixando o app como um novo usuário. Deseja continuar?',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Limpar tudo',
-          style: 'destructive',
-          onPress: () => {
-            void (async () => {
-              setClearingRecords(true);
-              try {
-                await clearAllUserRecords(currentUserId);
-                await setHideBalancesPreference(false, currentUserId);
-                await refreshProfile();
-                notifyDataChanged();
-                Alert.alert(
-                  'Registros limpos',
-                  'Todos os dados foram removidos da sua conta com sucesso.'
-                );
-              } catch (error) {
-                // Mesmo em falha parcial, atualiza as telas para refletir o estado real da nuvem.
-                notifyDataChanged();
-                Alert.alert(
-                  'Não foi possível limpar os registros',
-                  error instanceof Error ? error.message : 'Tente novamente.'
-                );
-              } finally {
-                setClearingRecords(false);
-              }
-            })();
-          },
-        },
-      ]
-    );
+    const accepted = await confirm({
+      title: 'Limpar todos os registros?',
+      message:
+        'Todos os lançamentos, contas, cartões, faturas, categorias, metas, orçamentos e marcadores serão removidos permanentemente da nuvem, deixando o app como um novo usuário. Deseja continuar?',
+      confirmText: 'Limpar tudo',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!accepted) return;
+
+    setClearingRecords(true);
+    try {
+      await clearAllUserRecords(currentUserId);
+      await setHideBalancesPreference(false, currentUserId);
+      await refreshProfile();
+      notifyDataChanged();
+      showToast({
+        type: 'success',
+        title: 'Registros limpos',
+        message: 'Todos os dados foram removidos da sua conta com sucesso.',
+      });
+    } catch (error) {
+      // Mesmo em falha parcial, atualiza as telas para refletir o estado real da nuvem.
+      notifyDataChanged();
+      showToast({
+        type: 'error',
+        title: 'Não foi possível limpar os registros',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
+    } finally {
+      setClearingRecords(false);
+    }
   }
 
   const lockOptions: {
@@ -429,36 +451,39 @@ export default function SettingsScreen() {
 
   const biometricBlocked = !lockSettings.biometricEnabled && biometricStatus !== 'available';
 
+  const cardSurfaceStyle = {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+  } as const;
+
   return (
-    <SafeAreaView className="flex-1 bg-background-light dark:bg-background-dark">
-      {/* Barra superior */}
+    <SafeAreaView className="flex-1" style={{ backgroundColor: colors.background }}>
+      {/* Barra superior integrada ao fundo neutro */}
       <View className="flex-row items-center justify-between px-5 py-3">
         <Pressable
           onPress={() => router.back()}
-          className="flex-row items-center gap-1.5 rounded-full bg-card-light px-3 py-2 shadow-xs active:opacity-80 dark:bg-card-dark"
+          accessibilityRole="button"
+          accessibilityLabel="Voltar"
+          className="h-12 w-12 items-center justify-center rounded-full active:opacity-80"
+          style={cardSurfaceStyle}
         >
-          <ArrowLeft size={18} color={colors.primary} />
-          <Text className="text-sm font-semibold text-primary dark:text-primary-light">
-            Voltar
-          </Text>
+          <ArrowLeft size={22} color={colors.text} />
         </Pressable>
 
-        <Text className="text-lg font-bold text-slate-900 dark:text-slate-100">
+        <Text className="text-2xl font-extrabold" style={{ color: colors.text }}>
           Configurações
         </Text>
-        <View className="w-16" />
+        <View className="w-12" />
       </View>
 
       <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 40 }}>
         {/* Tema do Aplicativo */}
-        <View
-          className="mb-5 rounded-3xl bg-card-light p-5 shadow-sm dark:bg-card-dark"
-          style={{ borderWidth: 1, borderColor: colors.border }}
-        >
-          <Text className="mb-1 text-base font-bold text-slate-900 dark:text-slate-100">
+        <View className="mb-5 rounded-3xl p-5" style={cardSurfaceStyle}>
+          <Text className="mb-1 text-lg font-bold" style={{ color: colors.text }}>
             Aparência
           </Text>
-          <Text className="mb-4 text-xs text-slate-500 dark:text-slate-400">
+          <Text className="mb-4 text-sm" style={{ color: colors.textMuted }}>
             Escolha entre tema claro, escuro ou acompanhar o sistema
           </Text>
 
@@ -469,15 +494,15 @@ export default function SettingsScreen() {
                 <Pressable
                   key={value}
                   onPress={() => void setThemeMode(value)}
-                  className={`flex-1 items-center rounded-2xl border py-3 ${
+                  className={`min-h-[64px] flex-1 items-center justify-center rounded-2xl border py-3.5 ${
                     selected
                       ? 'border-primary bg-primary/10'
                       : 'border-slate-200 bg-background-light dark:border-slate-700 dark:bg-background-dark'
                   }`}
                 >
-                  <Icon size={18} color={selected ? colors.primary : colors.textMuted} />
+                  <Icon size={20} color={selected ? colors.primary : colors.textMuted} />
                   <Text
-                    className={`mt-1.5 text-xs font-bold ${
+                    className={`mt-1.5 text-sm font-bold ${
                       selected
                         ? 'text-primary dark:text-primary-light'
                         : 'text-slate-600 dark:text-slate-300'
@@ -492,16 +517,13 @@ export default function SettingsScreen() {
         </View>
 
         {/* Bloqueio do App */}
-        <View
-          className="mb-5 rounded-3xl bg-card-light p-5 shadow-sm dark:bg-card-dark"
-          style={{ borderWidth: 1, borderColor: colors.border }}
-        >
+        <View className="mb-5 rounded-3xl p-5" style={cardSurfaceStyle}>
           <View className="mb-4 flex-row items-center justify-between">
             <View className="flex-1 pr-2">
-              <Text className="text-base font-bold text-slate-900 dark:text-slate-100">
+              <Text className="text-lg font-bold" style={{ color: colors.text }}>
                 Bloqueio do App
               </Text>
-              <Text className="text-xs text-slate-500 dark:text-slate-400">
+              <Text className="mt-0.5 text-sm" style={{ color: colors.textMuted }}>
                 Protege o acesso ao abrir ou voltar do segundo plano
               </Text>
             </View>
@@ -514,42 +536,42 @@ export default function SettingsScreen() {
                 <Pressable
                   key={id}
                   onPress={() => void handleSelectLockMethod(id)}
-                  className={`flex-row items-center justify-between rounded-2xl border p-3.5 ${
+                  className={`min-h-[68px] flex-row items-center justify-between rounded-2xl border p-4 ${
                     active
                       ? 'border-primary bg-primary/10'
                       : 'border-slate-200 bg-background-light dark:border-slate-700 dark:bg-background-dark'
                   }`}
                 >
-                  <View className="flex-1 flex-row items-center gap-3 pr-2">
+                  <View className="flex-1 flex-row items-center gap-3.5 pr-2">
                     <View
-                      className={`h-10 w-10 items-center justify-center rounded-xl ${
+                      className={`h-11 w-11 items-center justify-center rounded-xl ${
                         active ? 'bg-primary' : 'bg-slate-200/70 dark:bg-slate-800'
                       }`}
                     >
-                      <Icon size={18} color={active ? '#FFFFFF' : colors.textMuted} />
+                      <Icon size={20} color={active ? '#FFFFFF' : colors.textMuted} />
                     </View>
                     <View className="flex-1">
                       <View className="flex-row items-center gap-2">
-                        <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        <Text className="text-base font-bold" style={{ color: colors.text }}>
                           {title}
                         </Text>
                         {badge ? (
-                          <View className="rounded-full bg-primary/15 px-2 py-0.5">
-                            <Text className="text-[10px] font-bold text-primary dark:text-primary-light">
+                          <View className="rounded-full bg-primary/15 px-2.5 py-0.5">
+                            <Text className="text-xs font-bold text-primary dark:text-primary-light">
                               {badge}
                             </Text>
                           </View>
                         ) : null}
                       </View>
-                      <Text className="text-xs text-slate-500 dark:text-slate-400">
+                      <Text className="mt-0.5 text-sm" style={{ color: colors.textMuted }}>
                         {subtitle}
                       </Text>
                     </View>
                   </View>
 
                   {active ? (
-                    <View className="h-6 w-6 items-center justify-center rounded-full bg-primary">
-                      <Check size={14} color="#FFFFFF" />
+                    <View className="h-7 w-7 items-center justify-center rounded-full bg-primary">
+                      <Check size={15} color="#FFFFFF" />
                     </View>
                   ) : null}
                 </Pressable>
@@ -561,38 +583,38 @@ export default function SettingsScreen() {
                 onPress={() => void handleToggleBiometric()}
                 accessibilityState={{ disabled: biometricBlocked }}
                 style={{ opacity: biometricBlocked ? 0.6 : 1 }}
-                className={`flex-row items-center justify-between rounded-2xl border p-3.5 ${
+                className={`min-h-[68px] flex-row items-center justify-between rounded-2xl border p-4 ${
                   lockSettings.biometricEnabled
                     ? 'border-primary bg-primary/10'
                     : 'border-slate-200 bg-background-light dark:border-slate-700 dark:bg-background-dark'
                 }`}
               >
-                <View className="flex-1 flex-row items-center gap-3 pr-2">
+                <View className="flex-1 flex-row items-center gap-3.5 pr-2">
                   <View
-                    className={`h-10 w-10 items-center justify-center rounded-xl ${
+                    className={`h-11 w-11 items-center justify-center rounded-xl ${
                       lockSettings.biometricEnabled
                         ? 'bg-primary'
                         : 'bg-slate-200/70 dark:bg-slate-800'
                     }`}
                   >
                     <Fingerprint
-                      size={18}
+                      size={20}
                       color={lockSettings.biometricEnabled ? '#FFFFFF' : colors.textMuted}
                     />
                   </View>
                   <View className="flex-1">
-                    <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    <Text className="text-base font-bold" style={{ color: colors.text }}>
                       Desbloquear com biometria
                     </Text>
-                    <Text className="text-xs text-slate-500 dark:text-slate-400">
+                    <Text className="mt-0.5 text-sm" style={{ color: colors.textMuted }}>
                       {getBiometricAvailabilityText(biometricStatus)} • Digital ou reconhecimento
                       facial como alternativa ao {lockMethod === 'pin' ? 'PIN' : 'padrão'}
                     </Text>
                   </View>
                 </View>
                 {lockSettings.biometricEnabled ? (
-                  <View className="h-6 w-6 items-center justify-center rounded-full bg-primary">
-                    <Check size={14} color="#FFFFFF" />
+                  <View className="h-7 w-7 items-center justify-center rounded-full bg-primary">
+                    <Check size={15} color="#FFFFFF" />
                   </View>
                 ) : null}
               </Pressable>
@@ -601,36 +623,33 @@ export default function SettingsScreen() {
         </View>
 
         {/* Migração & Backup Completo */}
-        <View
-          className="mt-5 rounded-3xl bg-card-light p-5 shadow-sm dark:bg-card-dark"
-          style={{ borderWidth: 1, borderColor: colors.border }}
-        >
-          <View className="mb-4 flex-row items-center gap-3">
-            <View className="h-10 w-10 items-center justify-center rounded-xl bg-primary/15">
-              <DatabaseBackup size={20} color={colors.primary} />
+        <View className="rounded-3xl p-5" style={cardSurfaceStyle}>
+          <View className="mb-4 flex-row items-center gap-3.5">
+            <View className="h-11 w-11 items-center justify-center rounded-xl bg-primary/15">
+              <DatabaseBackup size={22} color={colors.primary} />
             </View>
             <View className="flex-1">
-              <Text className="text-base font-bold text-slate-900 dark:text-slate-100">
+              <Text className="text-lg font-bold" style={{ color: colors.text }}>
                 Migração & Backup
               </Text>
-              <Text className="text-xs text-slate-500 dark:text-slate-400">
+              <Text className="mt-0.5 text-sm" style={{ color: colors.textMuted }}>
                 Importe seu histórico do Mobills (.csv) ou faça backup total (.json)
               </Text>
             </View>
           </View>
 
-          <View className="gap-2.5">
+          <View className="gap-3">
             <Pressable
               onPress={() => void handleImportMobillsCsv()}
               disabled={migratingAction !== null}
-              className="flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-3.5 active:opacity-85"
+              className="min-h-[54px] flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-4 active:opacity-85"
             >
               {migratingAction === 'csv' ? (
                 <ActivityIndicator color="#FFFFFF" />
               ) : (
                 <>
-                  <FileSpreadsheet size={18} color="#FFFFFF" />
-                  <Text className="text-sm font-bold text-white">
+                  <FileSpreadsheet size={20} color="#FFFFFF" />
+                  <Text className="text-base font-bold text-white">
                     Importar CSV do Mobills
                   </Text>
                 </>
@@ -641,14 +660,14 @@ export default function SettingsScreen() {
               <Pressable
                 onPress={() => void handleExportBackup()}
                 disabled={migratingAction !== null}
-                className="flex-1 flex-row items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-background-light py-3 active:opacity-80 dark:border-slate-700 dark:bg-background-dark"
+                className="min-h-[50px] flex-1 flex-row items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-background-light py-3.5 active:opacity-80 dark:border-slate-700 dark:bg-background-dark"
               >
                 {migratingAction === 'export' ? (
                   <ActivityIndicator color={colors.primary} />
                 ) : (
                   <>
-                    <Download size={16} color={colors.primary} />
-                    <Text className="text-xs font-bold text-primary dark:text-primary-light">
+                    <Download size={18} color={colors.primary} />
+                    <Text className="text-sm font-bold text-primary dark:text-primary-light">
                       Exportar Backup
                     </Text>
                   </>
@@ -658,14 +677,14 @@ export default function SettingsScreen() {
               <Pressable
                 onPress={() => void handleRestoreBackup()}
                 disabled={migratingAction !== null}
-                className="flex-1 flex-row items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-background-light py-3 active:opacity-80 dark:border-slate-700 dark:bg-background-dark"
+                className="min-h-[50px] flex-1 flex-row items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-background-light py-3.5 active:opacity-80 dark:border-slate-700 dark:bg-background-dark"
               >
                 {migratingAction === 'restore' ? (
                   <ActivityIndicator color={colors.income} />
                 ) : (
                   <>
-                    <Upload size={16} color={colors.income} />
-                    <Text className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                    <Upload size={18} color={colors.income} />
+                    <Text className="text-sm font-bold" style={{ color: colors.text }}>
                       Restaurar Backup
                     </Text>
                   </>
@@ -676,21 +695,21 @@ export default function SettingsScreen() {
         </View>
 
         <Pressable
-          onPress={handleClearAllRecords}
+          onPress={() => void handleClearAllRecords()}
           disabled={clearingRecords}
-          className="mt-5 flex-row items-center justify-center gap-2 rounded-2xl border border-expense/40 bg-expense/10 py-4 active:opacity-80 disabled:opacity-60"
+          className="mt-5 min-h-[54px] flex-row items-center justify-center gap-2 rounded-2xl border border-expense/40 bg-expense/10 py-4 active:opacity-80 disabled:opacity-60"
         >
           {clearingRecords ? (
             <>
               <ActivityIndicator color={colors.expense} />
-              <Text className="text-sm font-bold text-expense">
+              <Text className="text-base font-bold text-expense">
                 Limpando registros...
               </Text>
             </>
           ) : (
             <>
-              <RotateCcw size={18} color={colors.expense} />
-              <Text className="text-sm font-bold text-expense">Limpar todos os registros</Text>
+              <RotateCcw size={20} color={colors.expense} />
+              <Text className="text-base font-bold text-expense">Limpar todos os registros</Text>
             </>
           )}
         </Pressable>
@@ -705,13 +724,13 @@ export default function SettingsScreen() {
         statusBarTranslucent
       >
         <View className="flex-1 items-center justify-center bg-black/60 px-6">
-          <View className="w-full max-w-sm rounded-3xl bg-card-light p-6 dark:bg-card-dark">
+          <View className="w-full max-w-sm rounded-3xl p-6" style={{ backgroundColor: colors.card }}>
             <View className="mb-4 flex-row items-center justify-between">
-              <Text className="text-lg font-bold text-slate-900 dark:text-slate-100">
+              <Text className="text-xl font-bold" style={{ color: colors.text }}>
                 {pinStep === 'create' ? 'Criar PIN' : 'Confirmar PIN'}
               </Text>
-              <Pressable onPress={() => setPinModalVisible(false)}>
-                <X size={20} color={colors.textMuted} />
+              <Pressable onPress={() => setPinModalVisible(false)} className="p-1">
+                <X size={22} color={colors.textMuted} />
               </Pressable>
             </View>
 
@@ -725,14 +744,14 @@ export default function SettingsScreen() {
                       setPinInput('');
                       setPinHint(null);
                     }}
-                    className={`flex-1 items-center rounded-xl py-2 ${
+                    className={`min-h-[42px] flex-1 items-center justify-center rounded-xl py-2.5 ${
                       pinSize === len
                         ? 'bg-primary'
                         : 'bg-background-light dark:bg-background-dark'
                     }`}
                   >
                     <Text
-                      className={`text-xs font-bold ${
+                      className={`text-sm font-bold ${
                         pinSize === len ? 'text-white' : 'text-slate-600 dark:text-slate-300'
                       }`}
                     >
@@ -744,7 +763,7 @@ export default function SettingsScreen() {
             ) : null}
 
             <Text
-              className={`mb-5 text-center text-xs ${
+              className={`mb-5 text-center text-sm ${
                 pinError
                   ? 'font-semibold text-expense'
                   : 'text-slate-500 dark:text-slate-400'
@@ -777,18 +796,21 @@ export default function SettingsScreen() {
         statusBarTranslucent
       >
         <View className="flex-1 items-center justify-center bg-black/60 px-6">
-          <View className="w-full max-w-sm items-center rounded-3xl bg-card-light p-6 dark:bg-card-dark">
+          <View
+            className="w-full max-w-sm items-center rounded-3xl p-6"
+            style={{ backgroundColor: colors.card }}
+          >
             <View className="mb-2 w-full flex-row items-center justify-between">
-              <Text className="text-lg font-bold text-slate-900 dark:text-slate-100">
+              <Text className="text-xl font-bold" style={{ color: colors.text }}>
                 {patternStep === 'create' ? 'Definir Padrão' : 'Confirmar Padrão'}
               </Text>
-              <Pressable onPress={() => setPatternModalVisible(false)}>
-                <X size={20} color={colors.textMuted} />
+              <Pressable onPress={() => setPatternModalVisible(false)} className="p-1">
+                <X size={22} color={colors.textMuted} />
               </Pressable>
             </View>
 
             <Text
-              className={`mb-5 text-center text-xs font-medium ${
+              className={`mb-5 text-center text-sm font-medium ${
                 patternError ? 'text-expense' : 'text-slate-500 dark:text-slate-400'
               }`}
             >

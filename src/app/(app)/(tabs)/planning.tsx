@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import {
   ActivityIndicator,
-  Alert,
   BackHandler,
   KeyboardAvoidingView,
   Modal,
@@ -16,9 +15,9 @@ import {
 import * as Haptics from 'expo-haptics';
 import Animated, {
   FadeInDown,
+  SlideInDown,
   SlideInLeft,
   SlideInRight,
-  SlideInDown,
   SlideOutLeft,
   SlideOutRight,
   useAnimatedStyle,
@@ -47,11 +46,11 @@ import {
   fetchAllPaginated,
   getBudgetMonthsByUser,
   getCategoriesByUser,
+  getCreditCardTransactionsByMonth,
   getMonthlyBudgetTotal,
   getMonthlyBudgetsWithProgress,
   getPlanningSpendingGoal,
   getProfile,
-  getCreditCardTransactionsByMonth,
   getTransactionsByMonth,
   updatePlanningCreditCardMode,
   updatePlanningSpendingGoal,
@@ -63,6 +62,7 @@ import {
   CalculatorScrollView,
   CustomCalculatorKeyboard,
 } from '@/components/common/CustomCalculatorKeyboard';
+import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type {
@@ -79,7 +79,10 @@ import {
 import {
   buildMonthlyCalendarWeeks,
   calculateSpendingGoalAllowance,
+  type CalendarWeekBreakdown,
+  type SpendingGoalDeficitStrategy,
   type SpendingGoalFrequency,
+  type SpendingGoalSurplusStrategy,
 } from '@/utils/planningSpendingGoal';
 import {
   numberToCurrencyMaskBRL,
@@ -95,6 +98,8 @@ interface BudgetMonthSummary {
 interface PlanningSpendingGoalView {
   frequency: SpendingGoalFrequency;
   target_category_id: string | null;
+  surplus_strategy: SpendingGoalSurplusStrategy;
+  deficit_strategy: SpendingGoalDeficitStrategy;
 }
 
 const EMPTY_PROGRESS: MonthlyBudgetsWithProgress = {
@@ -131,6 +136,18 @@ function formatCurrencyBRL(value: number): string {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
+function formatTargetWeeksLabel(weeks: number[], withPreposition: 'a' | 'na'): string {
+  if (weeks.length === 0) return '';
+  if (weeks.length === 1) {
+    return `${withPreposition === 'a' ? 'a ' : 'na '}Semana ${weeks[0]}`;
+  }
+  const rangeText =
+    weeks.length === 2
+      ? `Semanas ${weeks[0]} e ${weeks[1]}`
+      : `Semanas ${weeks[0]} a ${weeks[weeks.length - 1]}`;
+  return `${withPreposition === 'a' ? 'as ' : 'nas '}${rangeText}`;
+}
+
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
@@ -141,6 +158,9 @@ export default function PlanningScreen() {
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const { showToast } = useToast();
+  const confirm = useConfirm();
+
   const [selectedDate, setSelectedDate] = useState(() => {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
@@ -237,22 +257,25 @@ export default function PlanningScreen() {
           goalConfig,
           monthTransactions,
           monthCardTransactions,
-        ] =
-          await Promise.all([
-            getCategoriesByUser(userId, 'expense'),
-            getBudgetMonthsByUser(userId),
-            getMonthlyBudgetTotal(userId, yearMonth),
-            getMonthlyBudgetsWithProgress(userId, yearMonth, mode),
-            getPlanningSpendingGoal(userId),
-            getTransactionsByMonth(userId, yearMonth),
-            fetchCardTransactionsForMode(),
-          ]);
+        ] = await Promise.all([
+          getCategoriesByUser(userId, 'expense'),
+          getBudgetMonthsByUser(userId),
+          getMonthlyBudgetTotal(userId, yearMonth),
+          getMonthlyBudgetsWithProgress(userId, yearMonth, mode),
+          getPlanningSpendingGoal(userId),
+          getTransactionsByMonth(userId, yearMonth),
+          fetchCardTransactionsForMode(),
+        ]);
 
         if (seq !== loadSeqRef.current) return;
 
+        const sortedCategories = [...expenseCategories].sort((a, b) =>
+          a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' })
+        );
+
         setCcMode(mode);
-        setCategories(expenseCategories);
-        setPlannedMonths(budgetMonths.map((referenceMonth) => ({ referenceMonth })));
+        setCategories(sortedCategories);
+        setPlannedMonths(budgetMonths.map((refMonth) => ({ referenceMonth: refMonth })));
         setMonthlyTotal(budgetTotal > 0 ? budgetTotal : null);
         setMonthlyTransactions(monthTransactions);
         setMonthlyCardTransactions(monthCardTransactions);
@@ -260,18 +283,20 @@ export default function PlanningScreen() {
         setSpendingGoal({
           frequency: goalConfig.frequency,
           target_category_id: goalConfig.targetCategoryId,
+          surplus_strategy: goalConfig.surplusStrategy,
+          deficit_strategy: goalConfig.deficitStrategy,
         });
       } catch (error) {
         if (seq !== loadSeqRef.current) return;
         const message = errorMessage(error, 'Não foi possível carregar o planejamento.');
         setLoadError(message);
         setProgress(EMPTY_PROGRESS);
-        Alert.alert('Erro ao carregar planejamento', message);
+        showToast({ type: 'error', title: 'Erro ao carregar planejamento', message });
       } finally {
         if (seq === loadSeqRef.current) setIsLoading(false);
       }
     },
-    [userId, yearMonth]
+    [showToast, userId, yearMonth]
   );
 
   useFocusEffect(
@@ -287,6 +312,7 @@ export default function PlanningScreen() {
   useEffect(() => {
     if (!menuVisible && !editorVisible && !copyPickerVisible) return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (isSubmitting) return true;
       if (copyPickerVisible) {
         setCopyPickerVisible(false);
       } else if (editorVisible) {
@@ -297,7 +323,12 @@ export default function PlanningScreen() {
       return true;
     });
     return () => subscription.remove();
-  }, [copyPickerVisible, editorVisible, menuVisible]);
+  }, [copyPickerVisible, editorVisible, isSubmitting, menuVisible]);
+
+  const existingBudgetCategoryIds = useMemo(
+    () => new Set(progress.budgets.map((item) => item.category.id)),
+    [progress.budgets]
+  );
 
   const monthTitle = `${MONTH_NAMES_PT[selectedDate.getMonth()]} ${selectedDate.getFullYear()}`;
   const progressWidth = Math.min(Math.max(progress.percentage, 0), 100);
@@ -307,16 +338,17 @@ export default function PlanningScreen() {
       : 0;
   const pendingWidth =
     progress.totalLimit > 0
-      ? Math.max(0, Math.min((progress.totalPending / progress.totalLimit) * 100, progressWidth - paidWidth))
+      ? Math.max(
+          0,
+          Math.min((progress.totalPending / progress.totalLimit) * 100, progressWidth - paidWidth)
+        )
       : 0;
   const hasPlanning = progress.budgets.length > 0 || monthlyTotal !== null;
   const selectedGoalCategory = spendingGoal?.target_category_id
     ? categories.find((category) => category.id === spendingGoal.target_category_id) ?? null
     : null;
   const spendingGoalTarget = spendingGoal?.target_category_id
-    ? progress.budgets.find(
-        (item) => item.category.id === spendingGoal.target_category_id
-      )
+    ? progress.budgets.find((item) => item.category.id === spendingGoal.target_category_id)
     : null;
   const spendingGoalBudget = spendingGoal?.target_category_id
     ? spendingGoalTarget?.limitAmount ?? 0
@@ -325,6 +357,11 @@ export default function PlanningScreen() {
     ? spendingGoalTarget?.totalSpent ?? 0
     : progress.totalSpent;
   const spendingGoalFrequency = spendingGoal?.frequency ?? 'weekly';
+  const surplusStrategy: SpendingGoalSurplusStrategy =
+    spendingGoal?.surplus_strategy ?? 'next_week';
+  const deficitStrategy: SpendingGoalDeficitStrategy =
+    spendingGoal?.deficit_strategy ?? 'next_week';
+
   const spendingGoalAllowance = calculateSpendingGoalAllowance(
     yearMonth,
     spendingGoalBudget,
@@ -342,21 +379,26 @@ export default function PlanningScreen() {
       if (
         spendingGoal?.target_category_id &&
         transaction.category_id !== spendingGoal.target_category_id
-      ) continue;
+      ) {
+        continue;
+      }
       const day = transaction.transaction_date.slice(8, 10);
       map[day] = (map[day] ?? 0) + Math.abs(transaction.amount);
     }
-    // Compras no cartão seguem o mesmo critério configurado (data da fatura vs data da compra).
     for (const item of monthlyCardTransactions) {
       if (
         spendingGoal?.target_category_id &&
         item.category_id !== spendingGoal.target_category_id
-      ) continue;
+      ) {
+        continue;
+      }
       if (ccMode === 'invoice_date') {
         if (
           item.invoice_reference_month &&
           item.invoice_reference_month.slice(0, 7) !== yearMonth
-        ) continue;
+        ) {
+          continue;
+        }
       } else if (item.purchase_date.slice(0, 7) !== yearMonth) {
         continue;
       }
@@ -375,12 +417,11 @@ export default function PlanningScreen() {
   ]);
   const calendarWeeks = useMemo(
     () =>
-      buildMonthlyCalendarWeeks(
-        yearMonth,
-        spendingGoalBudget,
-        dailyExpensesMap
-      ),
-    [dailyExpensesMap, spendingGoalBudget, yearMonth]
+      buildMonthlyCalendarWeeks(yearMonth, spendingGoalBudget, dailyExpensesMap, {
+        surplusStrategy,
+        deficitStrategy,
+      }),
+    [dailyExpensesMap, deficitStrategy, spendingGoalBudget, surplusStrategy, yearMonth]
   );
   const currentCalendarWeek =
     calendarWeeks.find((week) => week.isCurrentWeek) ?? calendarWeeks[0] ?? null;
@@ -396,17 +437,20 @@ export default function PlanningScreen() {
       const copiedCount = await copyBudgetMonth(userId, sourceMonth, yearMonth);
       setCopyPickerVisible(false);
       await loadPlanning({ silent: true });
-      Alert.alert(
-        copiedCount > 0 ? 'Planejamento copiado' : 'Planejamento atualizado',
-        copiedCount > 0
-          ? `${copiedCount} ${copiedCount === 1 ? 'orçamento foi copiado' : 'orçamentos foram copiados'} para ${monthTitle}.`
-          : `Não havia limites de categoria novos para copiar para ${monthTitle}.`
-      );
+      showToast({
+        type: copiedCount > 0 ? 'success' : 'info',
+        title: copiedCount > 0 ? 'Planejamento copiado' : 'Planejamento atualizado',
+        message:
+          copiedCount > 0
+            ? `${copiedCount} ${copiedCount === 1 ? 'orçamento foi copiado' : 'orçamentos foram copiados'} para ${monthTitle}.`
+            : `Não havia limites de categoria novos para copiar para ${monthTitle}.`,
+      });
     } catch (error) {
-      Alert.alert(
-        'Não foi possível copiar o planejamento',
-        errorMessage(error, 'Tente novamente.')
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível copiar o planejamento',
+        message: errorMessage(error, 'Tente novamente.'),
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -420,10 +464,11 @@ export default function PlanningScreen() {
     const allocatedEntries = Object.entries(allocations).filter(([, amount]) => amount > 0);
     const allocated = allocatedEntries.reduce((total, [, amount]) => total + amount, 0);
     if (allocated > totalAmount) {
-      Alert.alert(
-        'Distribuição acima do total',
-        'Reduza os valores distribuídos ou aumente o orçamento total.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Distribuição acima do total',
+        message: 'Reduza os valores distribuídos ou aumente o orçamento total.',
+      });
       return false;
     }
 
@@ -432,7 +477,6 @@ export default function PlanningScreen() {
       const mergedAllocations = new Map<string, number>(allocatedEntries);
       const remainder = Number((totalAmount - allocated).toFixed(2));
 
-      // Garante que a sobra sem categoria não seja descartada e preserve o totalLimit planejado.
       if (remainder > 0) {
         const existingOther = categories.find((cat) => {
           const normalized = cat.name.trim().toLowerCase();
@@ -459,10 +503,11 @@ export default function PlanningScreen() {
       }
 
       if (mergedAllocations.size === 0) {
-        Alert.alert(
-          'Distribua o orçamento',
-          'Defina um limite para pelo menos uma categoria para concluir o planejamento.'
-        );
+        showToast({
+          type: 'error',
+          title: 'Distribua o orçamento',
+          message: 'Defina um limite para pelo menos uma categoria para concluir o planejamento.',
+        });
         return false;
       }
 
@@ -475,12 +520,18 @@ export default function PlanningScreen() {
         });
       }
       await loadPlanning({ silent: true });
+      showToast({
+        type: 'success',
+        title: 'Planejamento criado',
+        message: `Limites definidos para ${monthTitle}.`,
+      });
       return true;
     } catch (error) {
-      Alert.alert(
-        'Não foi possível concluir o planejamento',
-        errorMessage(error, 'Tente novamente.')
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível concluir o planejamento',
+        message: errorMessage(error, 'Tente novamente.'),
+      });
       return false;
     } finally {
       setIsSubmitting(false);
@@ -506,95 +557,137 @@ export default function PlanningScreen() {
       setCcMode(mode);
       setMenuVisible(false);
       await loadPlanning({ silent: true });
+      showToast({
+        type: 'success',
+        title: 'Critério atualizado',
+      });
     } catch (error) {
-      Alert.alert(
-        'Não foi possível atualizar a configuração',
-        errorMessage(error, 'Tente novamente.')
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível atualizar a configuração',
+        message: errorMessage(error, 'Tente novamente.'),
+      });
     } finally {
       setIsSubmitting(false);
     }
   }
 
   async function handleSpendingGoalChange(
-    frequency: SpendingGoalFrequency,
-    targetCategoryId: string | null
+    next: Partial<{
+      frequency: SpendingGoalFrequency;
+      targetCategoryId: string | null;
+      surplusStrategy: SpendingGoalSurplusStrategy;
+      deficitStrategy: SpendingGoalDeficitStrategy;
+    }>
   ) {
     if (!userId || isSubmitting) return;
     const previous = spendingGoal;
-    setSpendingGoal({ frequency, target_category_id: targetCategoryId });
+    const frequency = next.frequency ?? spendingGoal?.frequency ?? 'weekly';
+    const targetCategoryId =
+      next.targetCategoryId !== undefined
+        ? next.targetCategoryId
+        : (spendingGoal?.target_category_id ?? null);
+    const nextSurplus =
+      next.surplusStrategy ?? spendingGoal?.surplus_strategy ?? 'next_week';
+    const nextDeficit =
+      next.deficitStrategy ?? spendingGoal?.deficit_strategy ?? 'next_week';
+
+    setSpendingGoal({
+      frequency,
+      target_category_id: targetCategoryId,
+      surplus_strategy: nextSurplus,
+      deficit_strategy: nextDeficit,
+    });
     setIsSubmitting(true);
     try {
       const saved = await updatePlanningSpendingGoal({
         userId,
         frequency,
         targetCategoryId,
+        surplusStrategy: nextSurplus,
+        deficitStrategy: nextDeficit,
       });
       setSpendingGoal({
         frequency: saved.frequency,
         target_category_id: saved.targetCategoryId,
+        surplus_strategy: saved.surplusStrategy,
+        deficit_strategy: saved.deficitStrategy,
       });
     } catch (error) {
       setSpendingGoal(previous);
-      Alert.alert(
-        'Não foi possível salvar a meta de gastos',
-        errorMessage(error, 'Tente novamente.')
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível salvar a meta de gastos',
+        message: errorMessage(error, 'Tente novamente.'),
+      });
     } finally {
       setIsSubmitting(false);
     }
   }
 
-  function handleDeleteMonthPlanning(targetMonth = yearMonth) {
+  async function handleDeleteMonthPlanning(targetMonth = yearMonth) {
     if (!userId) return;
     const [year, month] = targetMonth.split('-').map(Number);
     const title = `${MONTH_NAMES_PT[month - 1]} ${year}`;
-    Alert.alert(
-      'Excluir planejamento mensal?',
-      `Todos os orçamentos e metas planejadas para ${title} serão excluídos.`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Excluir',
-          style: 'destructive',
-          onPress: async () => {
-            setIsSubmitting(true);
-            try {
-              await deleteBudgetMonth(userId, targetMonth);
-              setMenuVisible(false);
-              await loadPlanning({ silent: true });
-            } catch (error) {
-              Alert.alert(
-                'Não foi possível excluir o planejamento',
-                errorMessage(error, 'Tente novamente.')
-              );
-            } finally {
-              setIsSubmitting(false);
-            }
-          },
-        },
-      ]
-    );
+    const confirmed = await confirm({
+      title: 'Excluir planejamento mensal?',
+      message: `Todos os orçamentos e metas planejadas para ${title} serão excluídos.`,
+      confirmText: 'Excluir',
+      destructive: true,
+    });
+    if (!confirmed) return;
+
+    setIsSubmitting(true);
+    try {
+      await deleteBudgetMonth(userId, targetMonth);
+      setMenuVisible(false);
+      await loadPlanning({ silent: true });
+      showToast({
+        type: 'success',
+        title: 'Planejamento excluído',
+      });
+    } catch (error) {
+      showToast({
+        type: 'error',
+        title: 'Não foi possível excluir o planejamento',
+        message: errorMessage(error, 'Tente novamente.'),
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
   }
 
   async function handleCopyPreviousMonth() {
     if (!userId || isSubmitting) return;
+    const prevDate = new Date(selectedDate.getFullYear(), selectedDate.getMonth() - 1, 1);
+    const prevTitle = `${MONTH_NAMES_PT[prevDate.getMonth()]} ${prevDate.getFullYear()}`;
+    setMenuVisible(false);
+
+    const confirmed = await confirm({
+      title: 'Copiar planejamento?',
+      message: `Deseja copiar os orçamentos de ${prevTitle} para ${monthTitle}?`,
+      confirmText: 'Copiar',
+    });
+    if (!confirmed) return;
+
     setIsSubmitting(true);
     try {
       const copiedCount = await copyPreviousMonthBudgets(userId, yearMonth);
-      setMenuVisible(false);
       await loadPlanning({ silent: true });
-      Alert.alert(
-        copiedCount > 0 ? 'Planejamento copiado' : 'Nada para copiar',
-        copiedCount > 0
-          ? `${copiedCount} ${copiedCount === 1 ? 'orçamento foi copiado' : 'orçamentos foram copiados'} para ${monthTitle}.`
-          : 'O mês anterior não tem orçamentos novos para este mês.'
-      );
+      showToast({
+        type: copiedCount > 0 ? 'success' : 'info',
+        title: copiedCount > 0 ? 'Planejamento copiado' : 'Nada para copiar',
+        message:
+          copiedCount > 0
+            ? `${copiedCount} ${copiedCount === 1 ? 'orçamento foi copiado' : 'orçamentos foram copiados'} para ${monthTitle}.`
+            : 'O mês anterior não tem orçamentos novos para este mês.',
+      });
     } catch (error) {
-      Alert.alert(
-        'Não foi possível copiar o planejamento',
-        errorMessage(error, 'Tente novamente.')
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível copiar o planejamento',
+        message: errorMessage(error, 'Tente novamente.'),
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -602,65 +695,90 @@ export default function PlanningScreen() {
 
   async function handleSaveBudget(categoryId: string, limitAmount: number) {
     if (!userId) throw new Error('Usuário não identificado.');
+    if (!editingBudget && existingBudgetCategoryIds.has(categoryId)) {
+      throw new Error('Esta categoria já possui um orçamento definido para este mês.');
+    }
     await upsertBudget({
       userId,
       categoryId,
       referenceMonth: yearMonth,
       plannedAmount: limitAmount,
+      preventDuplicate: !editingBudget,
     });
     setEditorVisible(false);
     await loadPlanning({ silent: true });
+    showToast({
+      type: 'success',
+      title: editingBudget ? 'Orçamento atualizado' : 'Orçamento definido',
+    });
   }
 
-  function handleDeleteBudget() {
+  async function handleDeleteBudget() {
     if (!editingBudget || !userId) return;
-    Alert.alert(
-      'Remover orçamento?',
-      `O orçamento de ${editingBudget.category.name} será removido deste mês.`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Remover',
-          style: 'destructive',
-          onPress: async () => {
-            setIsSubmitting(true);
-            try {
-              await deleteBudget(editingBudget.budget.id, userId);
-              setEditorVisible(false);
-              await loadPlanning({ silent: true });
-            } catch (error) {
-              Alert.alert(
-                'Não foi possível remover o orçamento',
-                errorMessage(error, 'Tente novamente.')
-              );
-            } finally {
-              setIsSubmitting(false);
-            }
-          },
-        },
-      ]
-    );
+    const target = editingBudget;
+    setEditorVisible(false);
+    const confirmed = await confirm({
+      title: 'Remover orçamento?',
+      message: `O orçamento de ${target.category.name} será removido deste mês.`,
+      confirmText: 'Remover',
+      destructive: true,
+    });
+    if (!confirmed) return;
+
+    setIsSubmitting(true);
+    try {
+      await deleteBudget(target.budget.id, userId);
+      await loadPlanning({ silent: true });
+      showToast({
+        type: 'success',
+        title: 'Orçamento removido',
+      });
+    } catch (error) {
+      showToast({
+        type: 'error',
+        title: 'Não foi possível remover o orçamento',
+        message: errorMessage(error, 'Tente novamente.'),
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
   }
+
+  const currentWeekExceeded =
+    spendingGoalFrequency === 'weekly' &&
+    currentCalendarWeek !== null &&
+    !currentCalendarWeek.isFutureMonth &&
+    currentCalendarWeek.availableAmount < 0;
+  const currentWeekHasRollover =
+    spendingGoalFrequency === 'weekly' &&
+    currentCalendarWeek !== null &&
+    Math.abs(currentCalendarWeek.rolloverAmount) >= 0.01;
 
   return (
-    <View className="flex-1 bg-background-light dark:bg-background-dark">
+    <View className="flex-1" style={{ backgroundColor: colors.background }}>
       <SafeAreaView className="flex-1" edges={[]}>
+        {/* Cabeçalho neutro integrado ao fundo */}
         <View
-          className="bg-primary px-5 pb-5"
-          style={{ paddingTop: Math.max(insets.top, 20) + 10 }}
+          className="px-5 pb-4"
+          style={{ paddingTop: Math.max(insets.top, 20) + 8 }}
         >
           <View className="flex-row items-center justify-between">
             <View>
-              <Text className="text-2xl font-extrabold text-white">Mensal</Text>
-              <Text className="mt-1 text-sm text-white/75">Planeje seus gastos por categoria</Text>
+              <Text className="text-2xl font-extrabold" style={{ color: colors.text }}>
+                Planejamento
+              </Text>
+              <Text className="mt-0.5 text-sm" style={{ color: colors.textMuted }}>
+                Limites mensais e metas de gastos
+              </Text>
             </View>
             <Pressable
               onPress={() => setMenuVisible(true)}
               accessibilityRole="button"
               accessibilityLabel="Opções do planejamento"
-              className="h-10 w-10 items-center justify-center rounded-full bg-white/15"
+              className="h-11 w-11 items-center justify-center rounded-full active:opacity-70"
+              style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
             >
-              <MoreVertical size={21} color="#FFFFFF" />
+              <MoreVertical size={21} color={colors.text} />
             </Pressable>
           </View>
           <View className="mt-4 flex-row items-center justify-between">
@@ -668,18 +786,25 @@ export default function PlanningScreen() {
               onPress={() => changeMonth(-1)}
               accessibilityRole="button"
               accessibilityLabel="Mês anterior"
-              className="h-10 w-10 items-center justify-center rounded-full bg-white/15 active:opacity-70"
+              className="h-11 w-11 items-center justify-center rounded-full active:opacity-70"
+              style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
             >
-              <ChevronLeft size={20} color="#FFFFFF" />
+              <ChevronLeft size={22} color={colors.text} />
             </Pressable>
-            <Text className="text-sm font-bold capitalize text-white">{monthTitle}</Text>
+            <Text
+              className="text-lg font-bold capitalize"
+              style={{ color: colors.text }}
+            >
+              {monthTitle}
+            </Text>
             <Pressable
               onPress={() => changeMonth(1)}
               accessibilityRole="button"
               accessibilityLabel="Próximo mês"
-              className="h-10 w-10 items-center justify-center rounded-full bg-white/15 active:opacity-70"
+              className="h-11 w-11 items-center justify-center rounded-full active:opacity-70"
+              style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
             >
-              <ChevronRight size={20} color="#FFFFFF" />
+              <ChevronRight size={22} color={colors.text} />
             </Pressable>
           </View>
         </View>
@@ -690,10 +815,18 @@ export default function PlanningScreen() {
               <ActivityIndicator color={colors.primary} />
             </View>
           ) : loadError ? (
-            <View className="items-center rounded-3xl bg-card-light px-5 py-9 dark:bg-card-dark">
-              <Text className="text-center text-sm font-medium text-expense">{loadError}</Text>
-              <Pressable onPress={() => void loadPlanning()} className="mt-4 rounded-full bg-primary/10 px-4 py-2">
-                <Text className="text-sm font-bold text-primary dark:text-primary-light">Tentar novamente</Text>
+            <View
+              className="mx-5 items-center rounded-3xl px-5 py-9"
+              style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
+            >
+              <Text className="text-center text-base font-medium text-expense">{loadError}</Text>
+              <Pressable
+                onPress={() => void loadPlanning()}
+                className="mt-4 rounded-full bg-primary/10 px-5 py-2.5"
+              >
+                <Text className="text-sm font-bold text-primary dark:text-primary-light">
+                  Tentar novamente
+                </Text>
               </Pressable>
             </View>
           ) : !hasPlanning ? (
@@ -713,307 +846,414 @@ export default function PlanningScreen() {
               showsVerticalScrollIndicator={false}
             >
               <>
-              <View
-                className="mb-5 rounded-3xl bg-card-light p-5 dark:bg-card-dark"
-                style={{ borderWidth: 1, borderColor: colors.border }}
-              >
-                <View className="mb-4 flex-row items-center gap-3">
-                  <View className="h-11 w-11 items-center justify-center rounded-2xl bg-primary/10">
-                    <CalendarDays size={22} color={colors.primary} />
-                  </View>
-                  <View className="flex-1">
-                    <Text className="text-base font-extrabold text-slate-900 dark:text-slate-100">
-                      Planejamento total
-                    </Text>
-                    <Text className="text-xs capitalize text-slate-500 dark:text-slate-400">
-                      {monthTitle}
-                    </Text>
-                  </View>
-                  <View className="flex-row items-center gap-2">
-                    <Text className="text-sm font-extrabold text-slate-700 dark:text-slate-200">
-                      {Math.round(progress.percentage)}%
-                    </Text>
-                    <Pressable
-                      onPress={() => handleDeleteMonthPlanning(yearMonth)}
-                      accessibilityRole="button"
-                      accessibilityLabel="Excluir planejamento deste mês"
-                      className="h-10 w-10 items-center justify-center rounded-full bg-expense/10"
+                <View
+                  className="mb-5 rounded-3xl p-5"
+                  style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
+                >
+                  <View className="mb-4 flex-row items-center gap-3">
+                    <View
+                      className="h-12 w-12 items-center justify-center rounded-2xl"
+                      style={{ backgroundColor: colors.primarySoft }}
                     >
-                      <Trash2 size={18} color={colors.expense} />
-                    </Pressable>
+                      <CalendarDays size={24} color={colors.primary} />
+                    </View>
+                    <View className="flex-1">
+                      <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                        Planejamento total
+                      </Text>
+                      <Text className="text-sm capitalize text-slate-500 dark:text-slate-400">
+                        {monthTitle}
+                      </Text>
+                    </View>
+                    <View className="flex-row items-center gap-2">
+                      <Text className="text-base font-extrabold text-slate-700 dark:text-slate-200">
+                        {Math.round(progress.percentage)}%
+                      </Text>
+                      <Pressable
+                        onPress={() => void handleDeleteMonthPlanning(yearMonth)}
+                        accessibilityRole="button"
+                        accessibilityLabel="Excluir planejamento deste mês"
+                        className="h-11 w-11 items-center justify-center rounded-full bg-expense/10"
+                      >
+                        <Trash2 size={19} color={colors.expense} />
+                      </Pressable>
+                    </View>
                   </View>
-                </View>
 
-                <View className="flex-row justify-between">
-                  <View>
-                    <Text className="text-xs text-slate-500 dark:text-slate-400">Restam</Text>
-                    <Text
-                      className="mt-1 text-xl font-extrabold"
-                      style={{ color: progress.totalRemaining < 0 ? colors.expense : colors.text }}
-                    >
-                      {formatCurrencyBRL(progress.totalRemaining)}
-                    </Text>
+                  <View className="flex-row justify-between">
+                    <View>
+                      <Text className="text-sm text-slate-500 dark:text-slate-400">Restam</Text>
+                      <Text
+                        className="mt-1 text-2xl font-extrabold"
+                        style={{ color: progress.totalRemaining < 0 ? colors.expense : colors.text }}
+                      >
+                        {formatCurrencyBRL(progress.totalRemaining)}
+                      </Text>
+                    </View>
+                    <View className="items-end">
+                      <Text className="text-sm text-slate-500 dark:text-slate-400">
+                        Disponível por dia
+                      </Text>
+                      <Text
+                        className="mt-1 text-2xl font-extrabold"
+                        style={{ color: progress.dailyAvailable < 0 ? colors.expense : colors.text }}
+                      >
+                        {formatCurrencyBRL(progress.dailyAvailable)}
+                      </Text>
+                    </View>
                   </View>
-                  <View className="items-end">
-                    <Text className="text-xs text-slate-500 dark:text-slate-400">Disponível por dia</Text>
-                    <Text
-                      className="mt-1 text-xl font-extrabold"
-                      style={{ color: progress.dailyAvailable < 0 ? colors.expense : colors.text }}
-                    >
-                      {formatCurrencyBRL(progress.dailyAvailable)}
-                    </Text>
+
+                  <View
+                    className="mt-5 h-3 flex-row overflow-hidden rounded-full"
+                    style={{
+                      backgroundColor:
+                        progress.percentage > 100 ? `${colors.expense}22` : colors.border,
+                    }}
+                  >
+                    <AnimatedAmountBar width={paidWidth} color="#087F5B" />
+                    <AnimatedAmountBar width={pendingWidth} color="#8DD8B8" />
+                  </View>
+                  <View className="mt-3 flex-row flex-wrap gap-x-4 gap-y-2">
+                    <LegendItem
+                      color="#087F5B"
+                      label={`${Math.round(progress.totalLimit > 0 ? (progress.totalPaid / progress.totalLimit) * 100 : 0)}% Despesas pagas`}
+                      textColor={colors.textMuted}
+                    />
+                    <LegendItem
+                      color="#8DD8B8"
+                      label={`${Math.round(progress.totalLimit > 0 ? (progress.totalPending / progress.totalLimit) * 100 : 0)}% Despesas previstas`}
+                      textColor={colors.textMuted}
+                    />
                   </View>
                 </View>
 
                 <View
-                  className="mt-5 h-2.5 flex-row overflow-hidden rounded-full"
-                  style={{
-                    backgroundColor:
-                      progress.percentage > 100 ? `${colors.expense}22` : colors.border,
-                  }}
+                  className="mb-5 rounded-3xl p-5"
+                  style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
                 >
-                  <AnimatedAmountBar width={paidWidth} color="#087F5B" />
-                  <AnimatedAmountBar width={pendingWidth} color="#8DD8B8" />
-                </View>
-                <View className="mt-3 flex-row flex-wrap gap-x-4 gap-y-2">
-                  <LegendItem
-                    color="#087F5B"
-                    label={`${Math.round(progress.totalLimit > 0 ? (progress.totalPaid / progress.totalLimit) * 100 : 0)}% Despesas pagas`}
-                    textColor={colors.textMuted}
-                  />
-                  <LegendItem
-                    color="#8DD8B8"
-                    label={`${Math.round(progress.totalLimit > 0 ? (progress.totalPending / progress.totalLimit) * 100 : 0)}% Despesas previstas`}
-                    textColor={colors.textMuted}
-                  />
-                </View>
-              </View>
-
-              <View
-                className="mb-5 rounded-3xl bg-card-light p-5 dark:bg-card-dark"
-                style={{ borderWidth: 1, borderColor: colors.border }}
-              >
-                <View className="flex-row items-start justify-between">
-                  <View className="flex-1 pr-3">
-                    <Text className="text-base font-extrabold text-slate-900 dark:text-slate-100">
-                      Meta de controle de gastos
-                    </Text>
-                    <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      {selectedGoalCategory ? selectedGoalCategory.name : null}
+                  <View className="flex-row items-start justify-between">
+                    <View className="flex-1 pr-3">
+                      <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                        Meta de controle de gastos
+                      </Text>
+                      {selectedGoalCategory ? (
+                        <Text className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                          {selectedGoalCategory.name}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <Text
+                      className="rounded-full px-3 py-1 text-xs font-extrabold text-primary"
+                      style={{ backgroundColor: colors.primarySoft }}
+                    >
+                      {spendingGoalFrequency === 'weekly'
+                        ? `Semanal (${calendarWeeks.length} sem.)`
+                        : 'Diária'}
                     </Text>
                   </View>
-                  <Text className="rounded-full bg-primary/10 px-2.5 py-1 text-xs font-extrabold text-primary">
-                    {spendingGoalFrequency === 'weekly'
-                      ? `Semanal (${calendarWeeks.length} sem. no mês)`
-                      : 'Diária'}
-                  </Text>
-                </View>
 
-                <View className="mt-4 flex-row rounded-xl bg-background-light p-1 dark:bg-background-dark">
-                  {([
-                    { value: 'weekly', label: 'Semanal' },
-                    { value: 'daily', label: 'Diária' },
-                  ] as const).map((option) => {
-                    const selected = spendingGoalFrequency === option.value;
-                    return (
-                      <Pressable
-                        key={option.value}
-                        onPress={() =>
-                          handleSpendingGoalChange(
-                            option.value,
-                            spendingGoal?.target_category_id ?? null
-                          )
-                        }
-                        accessibilityRole="button"
-                        accessibilityState={{ selected }}
-                        className={`flex-1 items-center rounded-lg px-3 py-2.5 ${
-                          selected ? 'bg-primary' : ''
-                        }`}
-                      >
-                        <Text
-                          className={`text-xs font-bold ${
-                            selected ? 'text-white' : 'text-slate-600 dark:text-slate-300'
+                  <View
+                    className="mt-4 flex-row rounded-xl p-1"
+                    style={{ backgroundColor: colors.background }}
+                  >
+                    {(
+                      [
+                        { value: 'weekly', label: 'Semanal' },
+                        { value: 'daily', label: 'Diária' },
+                      ] as const
+                    ).map((option) => {
+                      const selected = spendingGoalFrequency === option.value;
+                      return (
+                        <Pressable
+                          key={option.value}
+                          onPress={() => void handleSpendingGoalChange({ frequency: option.value })}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected }}
+                          className={`min-h-[44px] flex-1 items-center justify-center rounded-lg px-3 py-2.5 ${
+                            selected ? 'bg-primary' : ''
                           }`}
                         >
-                          {option.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
+                          <Text
+                            className={`text-sm font-bold ${
+                              selected ? 'text-white' : 'text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {option.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
 
-                <Text className="mb-2 mt-4 text-xs font-bold text-slate-600 dark:text-slate-300">
-                  Alvo da meta
-                </Text>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={{ gap: 8, paddingRight: 4 }}
-                >
-                  <Pressable
-                    onPress={() => void handleSpendingGoalChange(spendingGoalFrequency, null)}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: !spendingGoal?.target_category_id }}
-                    className={`rounded-full border px-3.5 py-2.5 ${
-                      !spendingGoal?.target_category_id
-                        ? 'border-primary bg-primary/10'
-                        : 'border-slate-200 dark:border-slate-700'
-                    }`}
+                  <Text className="mb-2 mt-4 text-sm font-bold text-slate-700 dark:text-slate-200">
+                    Alvo da meta
+                  </Text>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={{ gap: 8, paddingRight: 4 }}
                   >
-                    <Text
-                      className={`text-xs font-bold ${
+                    <Pressable
+                      onPress={() => void handleSpendingGoalChange({ targetCategoryId: null })}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: !spendingGoal?.target_category_id }}
+                      className={`min-h-[42px] items-center justify-center rounded-full border px-4 ${
                         !spendingGoal?.target_category_id
-                          ? 'text-primary'
-                          : 'text-slate-600 dark:text-slate-300'
+                          ? 'border-primary bg-primary/10'
+                          : 'border-slate-200 dark:border-slate-700'
                       }`}
                     >
-                      Orçamento total
-                    </Text>
-                  </Pressable>
-                  {categories.map((category) => {
-                    const selected = spendingGoal?.target_category_id === category.id;
-                    return (
-                      <Pressable
-                        key={category.id}
-                        onPress={() =>
-                          handleSpendingGoalChange(spendingGoalFrequency, category.id)
-                        }
-                        accessibilityRole="button"
-                        accessibilityState={{ selected }}
-                        className={`rounded-full border px-3.5 py-2.5 ${
-                          selected
-                            ? 'border-primary bg-primary/10'
-                            : 'border-slate-200 dark:border-slate-700'
+                      <Text
+                        className={`text-sm font-bold ${
+                          !spendingGoal?.target_category_id
+                            ? 'text-primary'
+                            : 'text-slate-600 dark:text-slate-300'
                         }`}
                       >
-                        <Text
-                          className={`text-xs font-bold ${
+                        Orçamento total
+                      </Text>
+                    </Pressable>
+                    {categories.map((category) => {
+                      const selected = spendingGoal?.target_category_id === category.id;
+                      return (
+                        <Pressable
+                          key={category.id}
+                          onPress={() =>
+                            void handleSpendingGoalChange({ targetCategoryId: category.id })
+                          }
+                          accessibilityRole="button"
+                          accessibilityState={{ selected }}
+                          className={`min-h-[42px] items-center justify-center rounded-full border px-4 ${
                             selected
-                              ? 'text-primary'
-                              : 'text-slate-600 dark:text-slate-300'
+                              ? 'border-primary bg-primary/10'
+                              : 'border-slate-200 dark:border-slate-700'
                           }`}
                         >
-                          {category.name}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
-
-                <View className="mt-4 flex-row items-end justify-between rounded-2xl bg-background-light p-4 dark:bg-background-dark">
-                  <View className="flex-1 pr-3">
-                    <Text className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                      {spendingGoalFrequency === 'weekly'
-                        ? 'Disponível nesta semana'
-                        : 'Disponível por dia'}
-                    </Text>
-                    <Text className="mt-1 text-xl font-extrabold text-primary">
-                      {formatCurrencyBRL(
-                        spendingGoalFrequency === 'weekly'
-                          ? currentCalendarWeek?.availableAmount ?? 0
-                          : spendingGoalAllowance.availableAmount
-                      )}
-                    </Text>
-                  </View>
-                  <View className="items-end">
-                    <Text className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                      Base planejada
-                    </Text>
-                    <Text className="mt-1 text-xs font-bold text-slate-800 dark:text-slate-100">
-                      {formatCurrencyBRL(
-                        spendingGoalFrequency === 'weekly'
-                          ? currentCalendarWeek?.plannedAmount ??
-                            spendingGoalAllowance.plannedPerWeek
-                          : spendingGoalBudget /
-                              Math.max(1, spendingGoalAllowance.daysInMonth)
-                      )}
-                      {spendingGoalFrequency === 'weekly' ? ' / semana' : ' / dia'}
-                    </Text>
-                  </View>
-                </View>
-                {spendingGoalFrequency === 'weekly' ? (
-                  <View className="mt-3 gap-2">
-                    {calendarWeeks.map((week) => (
-                      <View
-                        key={week.weekNumber}
-                        className={`flex-row items-center rounded-xl px-3 py-2.5 ${
-                          week.isCurrentWeek
-                            ? 'bg-primary/10'
-                            : 'bg-background-light dark:bg-background-dark'
-                        }`}
-                      >
-                        <View className="flex-1 pr-2">
                           <Text
-                            className={`text-xs font-semibold ${
-                              week.isCurrentWeek
+                            className={`text-sm font-bold ${
+                              selected
                                 ? 'text-primary'
                                 : 'text-slate-600 dark:text-slate-300'
                             }`}
                           >
-                            Semana {week.weekNumber} · {week.rangeLabel}
+                            {category.name}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+
+                  {spendingGoalFrequency === 'weekly' ? (
+                    <View className="mt-4 gap-3">
+                      <View>
+                        <Text className="mb-1.5 text-sm font-bold text-slate-700 dark:text-slate-200">
+                          Se sobrar na semana
+                        </Text>
+                        <View
+                          className="flex-row rounded-xl p-1"
+                          style={{ backgroundColor: colors.background }}
+                        >
+                          {(
+                            [
+                              { value: 'next_week', label: 'Somar na próxima' },
+                              { value: 'distribute_remaining', label: 'Dividir nas restantes' },
+                            ] as const
+                          ).map((option) => {
+                            const selected = surplusStrategy === option.value;
+                            return (
+                              <Pressable
+                                key={option.value}
+                                onPress={() =>
+                                  void handleSpendingGoalChange({ surplusStrategy: option.value })
+                                }
+                                accessibilityRole="button"
+                                accessibilityState={{ selected }}
+                                className={`min-h-[42px] flex-1 items-center justify-center rounded-lg px-2 py-2 ${
+                                  selected ? 'bg-primary' : ''
+                                }`}
+                              >
+                                <Text
+                                  numberOfLines={1}
+                                  adjustsFontSizeToFit
+                                  className={`text-xs font-bold ${
+                                    selected ? 'text-white' : 'text-slate-600 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {option.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+
+                      <View>
+                        <Text className="mb-1.5 text-sm font-bold text-slate-700 dark:text-slate-200">
+                          Se faltar (gasto em excesso)
+                        </Text>
+                        <View
+                          className="flex-row rounded-xl p-1"
+                          style={{ backgroundColor: colors.background }}
+                        >
+                          {(
+                            [
+                              { value: 'next_week', label: 'Descontar da próxima' },
+                              { value: 'distribute_remaining', label: 'Diluir nas restantes' },
+                            ] as const
+                          ).map((option) => {
+                            const selected = deficitStrategy === option.value;
+                            return (
+                              <Pressable
+                                key={option.value}
+                                onPress={() =>
+                                  void handleSpendingGoalChange({ deficitStrategy: option.value })
+                                }
+                                accessibilityRole="button"
+                                accessibilityState={{ selected }}
+                                className={`min-h-[42px] flex-1 items-center justify-center rounded-lg px-2 py-2 ${
+                                  selected ? 'bg-primary' : ''
+                                }`}
+                              >
+                                <Text
+                                  numberOfLines={1}
+                                  adjustsFontSizeToFit
+                                  className={`text-xs font-bold ${
+                                    selected ? 'text-white' : 'text-slate-600 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {option.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    </View>
+                  ) : null}
+
+                  <View
+                    className="mt-4 flex-row items-end justify-between rounded-2xl p-4"
+                    style={{ backgroundColor: colors.background }}
+                  >
+                    <View className="flex-1 pr-3">
+                      <Text className="text-sm font-semibold text-slate-500 dark:text-slate-400">
+                        {spendingGoalFrequency === 'weekly'
+                          ? currentCalendarWeek?.isFutureMonth
+                            ? 'Previsto na 1ª semana'
+                            : currentWeekExceeded
+                              ? 'Excesso nesta semana'
+                              : 'Disponível nesta semana'
+                          : 'Disponível por dia'}
+                      </Text>
+                      <Text
+                        className="mt-1 text-2xl font-extrabold"
+                        style={{
+                          color: currentWeekExceeded ? colors.expense : colors.primary,
+                        }}
+                      >
+                        {spendingGoalFrequency === 'weekly'
+                          ? currentWeekExceeded && currentCalendarWeek
+                            ? `Passou ${formatCurrencyBRL(Math.abs(currentCalendarWeek.availableAmount))}`
+                            : formatCurrencyBRL(currentCalendarWeek?.availableAmount ?? 0)
+                          : formatCurrencyBRL(spendingGoalAllowance.availableAmount)}
+                      </Text>
+                    </View>
+                    <View className="items-end">
+                      <Text className="text-sm font-semibold text-slate-500 dark:text-slate-400">
+                        {spendingGoalFrequency === 'weekly' ? 'Meta da semana' : 'Meta diária'}
+                      </Text>
+                      {spendingGoalFrequency === 'weekly' &&
+                      currentWeekHasRollover &&
+                      currentCalendarWeek ? (
+                        <View className="mt-1 flex-row items-baseline gap-1.5">
+                          <Text
+                            className="text-xs font-medium line-through"
+                            style={{ color: colors.textMuted }}
+                          >
+                            {formatCurrencyBRL(currentCalendarWeek.basePlannedAmount)}
+                          </Text>
+                          <Text className="text-xs font-bold" style={{ color: colors.textMuted }}>
+                            →
+                          </Text>
+                          <Text
+                            className="text-base font-extrabold"
+                            style={{ color: colors.text }}
+                          >
+                            {formatCurrencyBRL(currentCalendarWeek.plannedAmount)}
                           </Text>
                         </View>
-                        <Text
-                          className={`text-xs font-extrabold ${
-                            week.availableAmount < 0
-                              ? 'text-expense'
-                              : week.isCurrentWeek
-                                ? 'text-primary'
-                                : 'text-slate-800 dark:text-slate-100'
-                          }`}
-                        >
-                          {formatCurrencyBRL(week.availableAmount)}
+                      ) : (
+                        <Text className="mt-1 text-base font-extrabold text-slate-800 dark:text-slate-100">
+                          {formatCurrencyBRL(
+                            spendingGoalFrequency === 'weekly'
+                              ? currentCalendarWeek?.plannedAmount ??
+                                  spendingGoalAllowance.plannedPerWeek
+                              : spendingGoalBudget / Math.max(1, spendingGoalAllowance.daysInMonth)
+                          )}
+                          {spendingGoalFrequency === 'weekly' ? ' / sem.' : ' / dia'}
                         </Text>
-                      </View>
-                    ))}
+                      )}
+                    </View>
                   </View>
-                ) : null}
-                {spendingGoal?.target_category_id && !spendingGoalTarget ? (
-                  <Text className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                    Defina um orçamento para esta categoria para calcular sua meta.
-                  </Text>
-                ) : null}
-              </View>
 
-              <View className="mb-3 flex-row items-center justify-between">
-                <Text className="text-base font-extrabold text-slate-900 dark:text-slate-100">
-                  Orçamentos por categoria
-                </Text>
-                <Text className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  {progress.budgets.length}
-                </Text>
-              </View>
+                  {spendingGoalFrequency === 'weekly' ? (
+                    <View className="mt-3 gap-2.5">
+                      {calendarWeeks.map((week) => (
+                        <WeeklyGoalCard key={week.weekNumber} week={week} colors={colors} />
+                      ))}
+                    </View>
+                  ) : null}
 
-              {progress.budgets.length === 0 ? (
-                <View className="mb-4 items-center rounded-3xl border border-dashed border-slate-300 bg-card-light px-6 py-8 dark:border-slate-700 dark:bg-card-dark">
-                  <View className="mb-3 h-12 w-12 items-center justify-center rounded-full bg-income/10">
-                    <Target size={23} color={colors.income} />
-                  </View>
-                  <Text className="text-center text-sm font-bold text-slate-900 dark:text-slate-100">
-                    Seu planejamento começa aqui
+                  {spendingGoal?.target_category_id && !spendingGoalTarget ? (
+                    <Text className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+                      Defina um orçamento para esta categoria para calcular sua meta.
+                    </Text>
+                  ) : null}
+                </View>
+
+                <View className="mb-3 flex-row items-center justify-between">
+                  <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                    Orçamentos por categoria
                   </Text>
-                  <Text className="mt-1 text-center text-xs leading-5 text-slate-500 dark:text-slate-400">
-                    Defina um limite para cada categoria e acompanhe o que já gastou e o que está previsto.
+                  <Text className="text-sm font-semibold text-slate-500 dark:text-slate-400">
+                    {progress.budgets.length}
                   </Text>
                 </View>
-              ) : (
-                progress.budgets.map((item) => (
-                  <BudgetRow
-                    key={item.budget.id}
-                    item={item}
-                    colors={colors}
-                    onPress={() => openBudget(item)}
-                  />
-                ))
-              )}
 
-              <Pressable
-                onPress={openNewBudget}
-                className="mt-1 flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-4 active:opacity-80"
-              >
-                <Plus size={18} color="#FFFFFF" />
-                <Text className="text-sm font-extrabold text-white">DEFINIR NOVO ORÇAMENTO</Text>
-              </Pressable>
+                {progress.budgets.length === 0 ? (
+                  <View
+                    className="mb-4 items-center rounded-3xl border border-dashed px-6 py-8"
+                    style={{ backgroundColor: colors.card, borderColor: colors.border }}
+                  >
+                    <View className="mb-3 h-12 w-12 items-center justify-center rounded-full bg-income/10">
+                      <Target size={24} color={colors.income} />
+                    </View>
+                    <Text className="text-center text-base font-bold text-slate-900 dark:text-slate-100">
+                      Seu planejamento começa aqui
+                    </Text>
+                    <Text className="mt-1 text-center text-sm leading-5 text-slate-500 dark:text-slate-400">
+                      Defina um limite para cada categoria e acompanhe o que já gastou e o que está
+                      previsto.
+                    </Text>
+                  </View>
+                ) : (
+                  progress.budgets.map((item) => (
+                    <BudgetRow
+                      key={item.budget.id}
+                      item={item}
+                      colors={colors}
+                      onPress={() => openBudget(item)}
+                    />
+                  ))
+                )}
+
+                <Pressable
+                  onPress={openNewBudget}
+                  className="mt-1 flex-row items-center justify-center gap-2 rounded-2xl bg-primary py-4 active:opacity-80"
+                >
+                  <Plus size={20} color="#FFFFFF" />
+                  <Text className="text-sm font-extrabold text-white">DEFINIR NOVO ORÇAMENTO</Text>
+                </Pressable>
               </>
             </ScrollView>
           )}
@@ -1024,56 +1264,71 @@ export default function PlanningScreen() {
           transparent
           animationType="fade"
           statusBarTranslucent
-          onRequestClose={() => setMenuVisible(false)}
+          onRequestClose={() => {
+            if (!isSubmitting) setMenuVisible(false);
+          }}
         >
           <View style={StyleSheet.absoluteFill}>
             <Pressable
-              onPress={() => setMenuVisible(false)}
+              onPress={() => {
+                if (!isSubmitting) setMenuVisible(false);
+              }}
+              disabled={isSubmitting}
               accessibilityLabel="Fechar opções"
-              style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.2)' }]}
+              style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.35)' }]}
             />
             <View
-              className="absolute rounded-2xl bg-card-light p-3 shadow-lg dark:bg-card-dark"
+              className="absolute rounded-2xl p-3 shadow-lg"
               style={{
                 top: Math.max(insets.top, 20) + 54,
                 right: 16,
-                width: 290,
+                width: 300,
+                backgroundColor: colors.card,
                 borderWidth: 1,
                 borderColor: colors.border,
               }}
             >
               <Pressable
                 onPress={() => void handleCopyPreviousMonth()}
-                className="rounded-xl px-3 py-3 active:bg-primary/10"
+                disabled={isSubmitting}
+                className="flex-row items-center justify-between rounded-xl px-3 py-3.5 active:bg-primary/10"
+                style={{ opacity: isSubmitting ? 0.65 : 1 }}
               >
-                <Text className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-                  Copiar planejamento do mês anterior
+                <Text className="flex-1 text-sm font-semibold text-slate-800 dark:text-slate-100">
+                  {isSubmitting
+                    ? 'Copiando planejamento...'
+                    : 'Copiar planejamento do mês anterior'}
                 </Text>
+                {isSubmitting ? <ActivityIndicator size="small" color={colors.primary} /> : null}
               </Pressable>
               {hasPlanning ? (
                 <Pressable
-                  onPress={() => handleDeleteMonthPlanning(yearMonth)}
-                  className="mt-1 flex-row items-center gap-2 rounded-xl px-3 py-3 active:bg-expense/10"
+                  onPress={() => void handleDeleteMonthPlanning(yearMonth)}
+                  disabled={isSubmitting}
+                  className="mt-1 flex-row items-center gap-2 rounded-xl px-3 py-3.5 active:bg-expense/10"
+                  style={{ opacity: isSubmitting ? 0.5 : 1 }}
                 >
-                  <Trash2 size={17} color={colors.expense} />
+                  <Trash2 size={18} color={colors.expense} />
                   <Text className="text-sm font-semibold text-expense">
                     Excluir planejamento deste mês
                   </Text>
                 </Pressable>
               ) : null}
-              <View className="my-1 border-t border-slate-200 dark:border-slate-700" />
-              <Text className="px-3 pb-2 pt-2 text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              <View className="my-1 border-t" style={{ borderColor: colors.border }} />
+              <Text className="px-3 pb-2 pt-2 text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
                 Despesas no cartão
               </Text>
               <ModeOption
                 label="Pela data da compra"
                 selected={ccMode === 'purchase_date'}
+                disabled={isSubmitting}
                 colors={colors}
                 onPress={() => void handleModeChange('purchase_date')}
               />
               <ModeOption
                 label="Pela data da fatura"
                 selected={ccMode === 'invoice_date'}
+                disabled={isSubmitting}
                 colors={colors}
                 onPress={() => void handleModeChange('invoice_date')}
               />
@@ -1085,11 +1340,12 @@ export default function PlanningScreen() {
       {editorVisible ? (
         <BudgetEditorSheet
           categories={categories}
+          existingCategoryIds={existingBudgetCategoryIds}
           budget={editingBudget}
           colors={colors}
           onClose={() => setEditorVisible(false)}
           onSave={handleSaveBudget}
-          onDelete={editingBudget ? handleDeleteBudget : undefined}
+          onDelete={editingBudget ? () => void handleDeleteBudget() : undefined}
           onManageCategories={() => {
             setEditorVisible(false);
             router.push('/(app)/categories');
@@ -1100,11 +1356,240 @@ export default function PlanningScreen() {
         <CopyMonthSheet
           months={plannedMonths.filter((item) => item.referenceMonth !== yearMonth)}
           targetMonth={yearMonth}
+          targetMonthTitle={monthTitle}
+          isCopying={isSubmitting}
           colors={colors}
           onClose={() => setCopyPickerVisible(false)}
           onSelect={(month) => void handleCopyMonth(month)}
         />
       ) : null}
+    </View>
+  );
+}
+
+function WeeklyGoalCard({
+  week,
+  colors,
+}: {
+  week: CalendarWeekBreakdown;
+  colors: ReturnType<typeof useAppTheme>['colors'];
+}) {
+  const isCurrentActive = week.isCurrentWeek && !week.isFutureMonth && !week.isCompleted;
+  const statusLabel = week.isCompleted ? 'Encerrada' : isCurrentActive ? 'Atual' : 'Futura';
+
+  const hasRollover = Math.abs(week.rolloverAmount) >= 0.01;
+  const hasSurplusIn = week.surplusIn >= 0.01;
+  const hasDeficitIn = week.deficitIn >= 0.01;
+  const hasIncomingBadge = hasSurplusIn || hasDeficitIn;
+
+  let adjustmentBadgeText = '';
+  let adjustmentBadgeBg = colors.card;
+  let adjustmentBadgeColor = colors.textMuted;
+
+  if (hasSurplusIn && hasDeficitIn) {
+    adjustmentBadgeText = `+${formatCurrencyBRL(week.surplusIn)} sobra · -${formatCurrencyBRL(week.deficitIn)} excesso`;
+    adjustmentBadgeBg = colors.card;
+    adjustmentBadgeColor = colors.textMuted;
+  } else if (hasSurplusIn) {
+    adjustmentBadgeText = `+${formatCurrencyBRL(week.surplusIn)} de sobra`;
+    adjustmentBadgeBg = `${colors.income}18`;
+    adjustmentBadgeColor = colors.income;
+  } else if (hasDeficitIn) {
+    adjustmentBadgeText = `-${formatCurrencyBRL(week.deficitIn)} de excesso`;
+    adjustmentBadgeBg = `${colors.expense}18`;
+    adjustmentBadgeColor = colors.expense;
+  }
+
+  const isExceeded = week.availableAmount < -0.005;
+  const hasSurplusLeft = week.availableAmount > 0.005;
+
+  return (
+    <View
+      className="rounded-2xl px-4 py-3.5"
+      style={{
+        backgroundColor: isCurrentActive ? colors.primarySoft : colors.background,
+        borderWidth: isCurrentActive ? 1 : 0,
+        borderColor: isCurrentActive ? `${colors.primary}35` : 'transparent',
+      }}
+    >
+      {/* Linha 1: Título da semana + Etiqueta de status */}
+      <View className="flex-row items-center justify-between gap-2">
+        <View className="flex-1 flex-row flex-wrap items-baseline gap-1.5">
+          <Text
+            className="text-sm font-extrabold"
+            style={{ color: isCurrentActive ? colors.primary : colors.text }}
+          >
+            Semana {week.weekNumber}
+          </Text>
+          <Text className="text-xs font-medium" style={{ color: colors.textMuted }}>
+            · {week.rangeLabel}
+          </Text>
+        </View>
+
+        <View
+          className="rounded-full px-2.5 py-0.5"
+          style={{
+            backgroundColor: isCurrentActive
+              ? colors.primary
+              : week.isCompleted
+                ? `${colors.textMuted}18`
+                : colors.card,
+            borderWidth: !isCurrentActive && !week.isCompleted ? 1 : 0,
+            borderColor: colors.border,
+          }}
+        >
+          <Text
+            className="text-[11px] font-bold"
+            style={{
+              color: isCurrentActive ? '#FFFFFF' : colors.textMuted,
+            }}
+          >
+            {statusLabel}
+          </Text>
+        </View>
+      </View>
+
+      {/* Linha 2: Fluxo "De → Para" com contraste de peso */}
+      <View className="mt-2 flex-row flex-wrap items-center justify-between gap-2">
+        <View className="flex-row flex-wrap items-baseline gap-1.5">
+          <Text className="text-xs font-semibold" style={{ color: colors.textMuted }}>
+            Meta:
+          </Text>
+          {hasRollover ? (
+            <>
+              <Text
+                className="text-xs font-medium line-through"
+                style={{ color: colors.textMuted }}
+              >
+                {formatCurrencyBRL(week.basePlannedAmount)}
+              </Text>
+              <Text className="text-xs font-bold" style={{ color: colors.textMuted }}>
+                →
+              </Text>
+              <Text
+                className="text-lg font-extrabold"
+                style={{ color: isCurrentActive ? colors.primary : colors.text }}
+              >
+                {formatCurrencyBRL(week.plannedAmount)}
+              </Text>
+            </>
+          ) : (
+            <Text
+              className="text-lg font-extrabold"
+              style={{ color: isCurrentActive ? colors.primary : colors.text }}
+            >
+              {formatCurrencyBRL(week.plannedAmount)}
+            </Text>
+          )}
+        </View>
+
+        {hasIncomingBadge ? (
+          <View
+            className="rounded-lg px-2 py-0.5"
+            style={{ backgroundColor: adjustmentBadgeBg }}
+          >
+            <Text
+              className="text-[11px] font-bold"
+              style={{ color: adjustmentBadgeColor }}
+            >
+              {adjustmentBadgeText}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+
+      {/* Linha 3: Gasto, disponibilidade e destino da diferença */}
+      {week.isCompleted ? (
+        <View className="mt-2 border-t pt-2" style={{ borderColor: `${colors.border}80` }}>
+          <Text className="text-xs font-semibold" style={{ color: colors.textMuted }}>
+            <Text style={{ color: colors.text, fontWeight: '700' }}>
+              {formatCurrencyBRL(week.spentAmount)}
+            </Text>{' '}
+            gastos de {formatCurrencyBRL(week.plannedAmount)}
+          </Text>
+
+          {hasSurplusLeft ? (
+            <Text
+              className="mt-1 text-xs font-bold"
+              style={{ color: colors.income }}
+            >
+              ↳{' '}
+              {week.outgoingTargetWeekNumbers.length > 0
+                ? `${formatCurrencyBRL(week.availableAmount)} ${
+                    week.outgoingStrategy === 'next_week'
+                      ? `transferidos para ${formatTargetWeeksLabel(week.outgoingTargetWeekNumbers, 'a')}`
+                      : `diluídos ${formatTargetWeeksLabel(week.outgoingTargetWeekNumbers, 'na')}`
+                  }`
+                : `${formatCurrencyBRL(week.availableAmount)} economizados no fechamento`}
+            </Text>
+          ) : isExceeded ? (
+            <Text className="mt-1 text-xs">
+              <Text className="font-extrabold" style={{ color: colors.expense }}>
+                ↳ Passou {formatCurrencyBRL(Math.abs(week.availableAmount))}
+              </Text>
+              {week.outgoingTargetWeekNumbers.length > 0 ? (
+                <Text className="font-medium" style={{ color: colors.textMuted }}>
+                  {' '}
+                  (
+                  {week.outgoingStrategy === 'next_week'
+                    ? `descontado ${formatTargetWeeksLabel(week.outgoingTargetWeekNumbers, 'na')}`
+                    : `diluído ${formatTargetWeeksLabel(week.outgoingTargetWeekNumbers, 'na')}`}
+                  )
+                </Text>
+              ) : null}
+            </Text>
+          ) : (
+            <Text className="mt-1 text-xs font-semibold" style={{ color: colors.textMuted }}>
+              ↳ Meta cumprida exatamente no limite
+            </Text>
+          )}
+        </View>
+      ) : isCurrentActive ? (
+        <View className="mt-2 border-t pt-2" style={{ borderColor: `${colors.primary}25` }}>
+          <View className="flex-row items-center justify-between gap-2">
+            <Text className="text-xs font-semibold" style={{ color: colors.textMuted }}>
+              <Text style={{ color: colors.text, fontWeight: '700' }}>
+                {formatCurrencyBRL(week.spentAmount)}
+              </Text>{' '}
+              gastos de {formatCurrencyBRL(week.plannedAmount)}
+            </Text>
+
+            {isExceeded ? (
+              <Text className="text-xs font-extrabold" style={{ color: colors.expense }}>
+                Passou {formatCurrencyBRL(Math.abs(week.availableAmount))}
+              </Text>
+            ) : (
+              <Text className="text-xs font-extrabold" style={{ color: colors.primary }}>
+                Disponível: {formatCurrencyBRL(week.availableAmount)}
+              </Text>
+            )}
+          </View>
+
+          {isExceeded && week.outgoingTargetWeekNumbers.length > 0 ? (
+            <Text className="mt-1 text-xs font-medium" style={{ color: colors.textMuted }}>
+              ↳{' '}
+              {week.outgoingStrategy === 'next_week'
+                ? `Será descontado ${formatTargetWeeksLabel(week.outgoingTargetWeekNumbers, 'na')}`
+                : `Será diluído ${formatTargetWeeksLabel(week.outgoingTargetWeekNumbers, 'na')}`}
+            </Text>
+          ) : null}
+        </View>
+      ) : (
+        <View
+          className="mt-2 flex-row items-center justify-between border-t pt-2"
+          style={{ borderColor: `${colors.border}80` }}
+        >
+          <Text className="text-xs font-semibold" style={{ color: colors.textMuted }}>
+            Disponível previsto
+          </Text>
+          <Text
+            className="text-xs font-extrabold"
+            style={{ color: isExceeded ? colors.expense : colors.text }}
+          >
+            {formatCurrencyBRL(week.availableAmount)}
+          </Text>
+        </View>
+      )}
     </View>
   );
 }
@@ -1124,6 +1609,7 @@ function PlanningWizard({
   onOpenCopyMonthPicker: () => void;
   onComplete: (totalAmount: number, allocations: Record<string, number>) => Promise<boolean>;
 }) {
+  const { showToast } = useToast();
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [isFinishing, setIsFinishing] = useState(false);
   const [direction, setDirection] = useState<'forward' | 'backward'>('forward');
@@ -1146,14 +1632,10 @@ function PlanningWizard({
       ),
     [allocations, selectedCategoryIds]
   );
-  const allocatedTotal = Object.values(numericAllocations).reduce(
-    (sum, value) => sum + value,
-    0
-  );
+  const allocatedTotal = Object.values(numericAllocations).reduce((sum, value) => sum + value, 0);
   const remaining = numericTotal - allocatedTotal;
-  const distributedPercentage = numericTotal > 0
-    ? Math.min((allocatedTotal / numericTotal) * 100, 100)
-    : 0;
+  const distributedPercentage =
+    numericTotal > 0 ? Math.min((allocatedTotal / numericTotal) * 100, 100) : 0;
 
   function moveTo(nextStep: 1 | 2 | 3 | 4) {
     setDirection(nextStep > step ? 'forward' : 'backward');
@@ -1189,14 +1671,19 @@ function PlanningWizard({
   async function finish() {
     if (isFinishing) return;
     if (numericTotal <= 0) {
-      Alert.alert('Orçamento inválido', 'Informe um valor total maior que zero.');
+      showToast({
+        type: 'error',
+        title: 'Orçamento inválido',
+        message: 'Informe um valor total maior que zero.',
+      });
       return;
     }
     if (allocatedTotal > numericTotal) {
-      Alert.alert(
-        'Distribuição acima do total',
-        'Reduza os valores distribuídos antes de concluir.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Distribuição acima do total',
+        message: 'Reduza os valores distribuídos antes de concluir.',
+      });
       return;
     }
     const values = Object.fromEntries(
@@ -1212,11 +1699,11 @@ function PlanningWizard({
 
   return (
     <View className="flex-1">
-      <View className="px-[18px] pb-3 pt-4">
+      <View className="px-[18px] pb-3 pt-2">
         <Text className="mb-2 text-xs font-extrabold uppercase tracking-wider text-primary">
           Passo {step} de 4
         </Text>
-        <View className="h-1.5 flex-row gap-1 overflow-hidden rounded-full">
+        <View className="h-2 flex-row gap-1 overflow-hidden rounded-full">
           {[1, 2, 3, 4].map((item) => (
             <View
               key={item}
@@ -1237,7 +1724,8 @@ function PlanningWizard({
           key={step}
           entering={(direction === 'forward' ? SlideInRight : SlideInLeft).duration(260)}
           exiting={(direction === 'forward' ? SlideOutLeft : SlideOutRight).duration(220)}
-          className="rounded-3xl bg-card-light p-5 dark:bg-card-dark"
+          className="rounded-3xl p-5"
+          style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
         >
           {step === 1 ? (
             <>
@@ -1251,7 +1739,7 @@ function PlanningWizard({
                 onPress={() => moveTo(2)}
                 className="mt-6 min-h-16 flex-row items-center justify-center rounded-2xl bg-primary px-5"
               >
-                <Plus size={19} color="#FFFFFF" />
+                <Plus size={20} color="#FFFFFF" />
                 <Text className="ml-2 text-sm font-extrabold text-white">
                   GERAR NOVO PLANEJAMENTO
                 </Text>
@@ -1262,7 +1750,7 @@ function PlanningWizard({
                 className="mt-3 min-h-16 flex-row items-center justify-center rounded-2xl border px-5"
                 style={{ borderColor: colors.border, opacity: plannedMonths.length ? 1 : 0.55 }}
               >
-                <CalendarDays size={18} color={colors.primary} />
+                <CalendarDays size={19} color={colors.primary} />
                 <Text className="ml-2 text-sm font-bold text-slate-800 dark:text-slate-100">
                   COPIAR PLANEJAMENTO DE OUTRO MÊS
                 </Text>
@@ -1294,9 +1782,9 @@ function PlanningWizard({
                   <Pressable
                     key={suggestion.amount}
                     onPress={() => setTotal(numberToCurrencyMaskBRL(suggestion.amount))}
-                    className="flex-1 items-center rounded-xl bg-primary/10 px-2 py-2.5"
+                    className="flex-1 items-center rounded-xl bg-primary/10 px-2 py-3"
                   >
-                    <Text className="text-xs font-bold text-primary">{suggestion.label}</Text>
+                    <Text className="text-sm font-bold text-primary">{suggestion.label}</Text>
                   </Pressable>
                 ))}
               </View>
@@ -1314,13 +1802,14 @@ function PlanningWizard({
                   onPress={() => setSelectedCategoryIds(categories.map((category) => category.id))}
                   className="flex-1 items-center rounded-xl bg-primary/10 px-3 py-3"
                 >
-                  <Text className="text-xs font-bold text-primary">Selecionar todas</Text>
+                  <Text className="text-sm font-bold text-primary">Selecionar todas</Text>
                 </Pressable>
                 <Pressable
                   onPress={() => setSelectedCategoryIds([])}
-                  className="flex-1 items-center rounded-xl bg-slate-100 px-3 py-3 dark:bg-slate-700"
+                  className="flex-1 items-center rounded-xl px-3 py-3"
+                  style={{ backgroundColor: colors.background }}
                 >
-                  <Text className="text-xs font-bold text-slate-600 dark:text-slate-200">
+                  <Text className="text-sm font-bold text-slate-600 dark:text-slate-200">
                     Limpar seleção
                   </Text>
                 </Pressable>
@@ -1335,36 +1824,36 @@ function PlanningWizard({
                       onPress={() => toggleCategory(category.id)}
                       accessibilityRole="checkbox"
                       accessibilityState={{ checked: selected }}
-                      className="min-h-14 flex-row items-center rounded-2xl border px-3"
+                      className="min-h-[60px] flex-row items-center rounded-2xl border px-3.5"
                       style={{
                         borderColor: selected ? category.color : colors.border,
                         backgroundColor: selected ? `${category.color}12` : colors.background,
                       }}
                     >
                       <View
-                        className="mr-3 h-10 w-10 items-center justify-center rounded-full"
+                        className="mr-3 h-11 w-11 items-center justify-center rounded-full"
                         style={{ backgroundColor: `${category.color}20` }}
                       >
-                        {React.createElement(Icon, { size: 20, color: category.color })}
+                        {React.createElement(Icon, { size: 21, color: category.color })}
                       </View>
-                      <Text className="flex-1 text-sm font-bold text-slate-900 dark:text-slate-100">
+                      <Text className="flex-1 text-base font-bold text-slate-900 dark:text-slate-100">
                         {category.name}
                       </Text>
                       {selected ? (
                         <Animated.View entering={FadeInDown.duration(140)}>
-                          <Check size={18} color={category.color} />
+                          <Check size={20} color={category.color} />
                         </Animated.View>
                       ) : null}
                     </Pressable>
                   );
                 })}
                 {categories.length === 0 ? (
-                  <Text className="py-6 text-center text-sm text-slate-500 dark:text-slate-400">
+                  <Text className="py-6 text-center text-base text-slate-500 dark:text-slate-400">
                     Cadastre categorias de despesa para montar um planejamento.
                   </Text>
                 ) : null}
               </View>
-              <Text className="mt-3 text-center text-xs font-bold text-slate-500 dark:text-slate-400">
+              <Text className="mt-3 text-center text-sm font-bold text-slate-500 dark:text-slate-400">
                 {selectedCategoryIds.length} selecionadas
               </Text>
             </>
@@ -1376,23 +1865,23 @@ function PlanningWizard({
                 subtitle="A sobra do planejamento pode permanecer sem categoria."
                 colors={colors}
               />
-              <View className="mt-5 gap-2">
+              <View className="mt-5 gap-2.5">
                 {selectedCategories.map((category) => {
                   const Icon = getCategoryIcon(category.icon);
                   return (
                     <View
                       key={category.id}
-                      className="flex-row items-center rounded-2xl border p-3"
+                      className="flex-row items-center rounded-2xl border p-3.5"
                       style={{ borderColor: colors.border, backgroundColor: colors.background }}
                     >
                       <View
-                        className="mr-3 h-10 w-10 items-center justify-center rounded-full"
+                        className="mr-3 h-11 w-11 items-center justify-center rounded-full"
                         style={{ backgroundColor: `${category.color}20` }}
                       >
-                        {React.createElement(Icon, { size: 20, color: category.color })}
+                        {React.createElement(Icon, { size: 21, color: category.color })}
                       </View>
                       <View className="flex-1">
-                        <Text className="mb-1 text-sm font-bold text-slate-900 dark:text-slate-100">
+                        <Text className="mb-1 text-base font-bold text-slate-900 dark:text-slate-100">
                           {category.name}
                         </Text>
                         <CalculatorAmountField
@@ -1400,25 +1889,28 @@ function PlanningWizard({
                           value={parseCurrencyMaskBRL(allocations[category.id] ?? '0')}
                           onChangeValue={(value) => updateAllocation(category.id, value)}
                           className="rounded-xl border px-3 py-2"
-                          labelClassName="text-[10px] font-medium text-slate-500 dark:text-slate-400"
-                          valueContainerClassName="mt-0.5 min-h-7 flex-row items-center"
-                          valueClassName="text-sm font-bold text-slate-900 dark:text-slate-100"
+                          labelClassName="text-xs font-medium text-slate-500 dark:text-slate-400"
+                          valueContainerClassName="mt-0.5 min-h-8 flex-row items-center"
+                          valueClassName="text-base font-bold text-slate-900 dark:text-slate-100"
                         />
                       </View>
-                      <View className="ml-2 gap-1">
+                      <View className="ml-2 gap-1.5">
                         <Pressable
                           onPress={() => adjustAllocation(category.id, 50)}
                           accessibilityLabel={`Adicionar R$ 50 ao limite de ${category.name}`}
-                          className="h-7 w-11 items-center justify-center rounded-lg bg-primary/10"
+                          className="h-8 w-12 items-center justify-center rounded-lg bg-primary/10"
                         >
-                          <Text className="text-[10px] font-extrabold text-primary">+50</Text>
+                          <Text className="text-xs font-extrabold text-primary">+50</Text>
                         </Pressable>
                         <Pressable
                           onPress={() => adjustAllocation(category.id, -50)}
                           accessibilityLabel={`Retirar R$ 50 do limite de ${category.name}`}
-                          className="h-7 w-11 items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-700"
+                          className="h-8 w-12 items-center justify-center rounded-lg"
+                          style={{ backgroundColor: colors.card }}
                         >
-                          <Text className="text-[10px] font-extrabold text-slate-600 dark:text-slate-200">−50</Text>
+                          <Text className="text-xs font-extrabold text-slate-600 dark:text-slate-200">
+                            −50
+                          </Text>
                         </Pressable>
                       </View>
                     </View>
@@ -1426,7 +1918,7 @@ function PlanningWizard({
                 })}
               </View>
               {remaining < 0 ? (
-                <Text className="mt-3 text-xs font-semibold text-expense">
+                <Text className="mt-3 text-sm font-semibold text-expense">
                   A distribuição ultrapassou o total planejado.
                 </Text>
               ) : null}
@@ -1436,10 +1928,15 @@ function PlanningWizard({
       </CalculatorScrollView>
 
       {step === 4 ? (
-        <View className="mx-[18px] mb-3 rounded-2xl border p-4" style={{ borderColor: colors.border }}>
+        <View
+          className="mx-[18px] mb-3 rounded-2xl border p-4"
+          style={{ borderColor: colors.border, backgroundColor: colors.card }}
+        >
           <View className="flex-row items-center justify-between">
             <View>
-              <Text className="text-xs font-semibold text-slate-500 dark:text-slate-400">Distribuído</Text>
+              <Text className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                Distribuído
+              </Text>
               <Text className="mt-1 text-base font-extrabold text-slate-900 dark:text-slate-100">
                 {formatCurrencyBRL(allocatedTotal)} de {formatCurrencyBRL(numericTotal)}
               </Text>
@@ -1454,7 +1951,10 @@ function PlanningWizard({
               </Text>
             </View>
           </View>
-          <View className="mt-3 h-2 overflow-hidden rounded-full" style={{ backgroundColor: colors.border }}>
+          <View
+            className="mt-3 h-2.5 overflow-hidden rounded-full"
+            style={{ backgroundColor: colors.border }}
+          >
             <AnimatedAmountBar width={distributedPercentage} color={colors.primary} />
           </View>
         </View>
@@ -1464,8 +1964,8 @@ function PlanningWizard({
         <View className="flex-row gap-3 px-[18px] pb-3 pt-2">
           <Pressable
             onPress={() => moveTo((step - 1) as 1 | 2 | 3 | 4)}
-            className="min-h-13 flex-1 flex-shrink items-center justify-center rounded-2xl border px-5 py-4"
-            style={{ borderColor: colors.border }}
+            className="min-h-14 flex-1 flex-shrink items-center justify-center rounded-2xl border px-5 py-4"
+            style={{ borderColor: colors.border, backgroundColor: colors.card }}
           >
             <Text className="text-sm font-bold text-slate-600 dark:text-slate-300">VOLTAR</Text>
           </Pressable>
@@ -1474,19 +1974,27 @@ function PlanningWizard({
               onPress={() => {
                 if (step === 2) {
                   if (numericTotal <= 0) {
-                    Alert.alert('Valor inválido', 'Informe um orçamento total maior que zero.');
+                    showToast({
+                      type: 'error',
+                      title: 'Valor inválido',
+                      message: 'Informe um orçamento total maior que zero.',
+                    });
                     return;
                   }
                   moveTo(3);
                 } else {
                   if (selectedCategoryIds.length === 0) {
-                    Alert.alert('Categorias obrigatórias', 'Selecione ao menos uma categoria.');
+                    showToast({
+                      type: 'error',
+                      title: 'Categorias obrigatórias',
+                      message: 'Selecione ao menos uma categoria.',
+                    });
                     return;
                   }
                   moveTo(4);
                 }
               }}
-              className="min-h-13 flex-1 flex-shrink items-center justify-center rounded-2xl bg-primary px-5 py-4"
+              className="min-h-14 flex-1 flex-shrink items-center justify-center rounded-2xl bg-primary px-5 py-4"
             >
               <Text
                 numberOfLines={1}
@@ -1494,7 +2002,7 @@ function PlanningWizard({
                 className="text-sm font-extrabold text-white"
               >
                 {step === 3
-                  ? `DISTRIBUIR VALORES (${selectedCategoryIds.length} SELECIONADAS)`
+                  ? `DISTRIBUIR VALORES (${selectedCategoryIds.length})`
                   : 'ESCOLHER CATEGORIAS'}
               </Text>
             </Pressable>
@@ -1502,7 +2010,7 @@ function PlanningWizard({
             <Pressable
               onPress={() => void finish()}
               disabled={remaining < 0 || numericTotal <= 0 || isFinishing}
-              className="min-h-13 flex-1 flex-shrink items-center justify-center rounded-2xl bg-primary px-5 py-4"
+              className="min-h-14 flex-1 flex-shrink items-center justify-center rounded-2xl bg-primary px-5 py-4"
               style={{ opacity: remaining < 0 || numericTotal <= 0 || isFinishing ? 0.55 : 1 }}
             >
               <Text
@@ -1533,11 +2041,14 @@ function StepHeading({
 }) {
   return (
     <View>
-      <Text className="text-xs font-extrabold uppercase tracking-wider" style={{ color: colors.primary }}>
+      <Text
+        className="text-xs font-extrabold uppercase tracking-wider"
+        style={{ color: colors.primary }}
+      >
         {step}
       </Text>
-      <Text className="mt-2 text-xl font-extrabold text-slate-900 dark:text-slate-100">{title}</Text>
-      <Text className="mt-1 text-sm text-slate-500 dark:text-slate-400">{subtitle}</Text>
+      <Text className="mt-2 text-2xl font-extrabold text-slate-900 dark:text-slate-100">{title}</Text>
+      <Text className="mt-1 text-base text-slate-500 dark:text-slate-400">{subtitle}</Text>
     </View>
   );
 }
@@ -1545,31 +2056,47 @@ function StepHeading({
 function CopyMonthSheet({
   months,
   targetMonth,
+  targetMonthTitle,
+  isCopying,
   colors,
   onClose,
   onSelect,
 }: {
   months: BudgetMonthSummary[];
   targetMonth: string;
+  targetMonthTitle: string;
+  isCopying: boolean;
   colors: ReturnType<typeof useAppTheme>['colors'];
   onClose: () => void;
   onSelect: (month: string) => void;
 }) {
+  const [selectedSourceMonth, setSelectedSourceMonth] = useState<string | null>(null);
   const [year, month] = targetMonth.split('-').map(Number);
   const previousMonth = getYearMonth(new Date(year, month - 2, 1));
+
+  const formatMonthLabel = (refMonth: string) => {
+    const [itemYear, itemMonth] = refMonth.split('-').map(Number);
+    return `${MONTH_NAMES_PT[itemMonth - 1]} ${itemYear}`;
+  };
+
   return (
     <Modal
       visible
       transparent
       animationType="fade"
       statusBarTranslucent
-      onRequestClose={onClose}
+      onRequestClose={() => {
+        if (!isCopying) onClose();
+      }}
     >
       <View style={StyleSheet.absoluteFill}>
         <Pressable
-          onPress={onClose}
+          onPress={() => {
+            if (!isCopying) onClose();
+          }}
+          disabled={isCopying}
           accessibilityLabel="Fechar seletor de mês"
-          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.55)' }]}
+          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.65)' }]}
         />
         <View className="flex-1 justify-end">
           <Animated.View
@@ -1579,46 +2106,110 @@ function CopyMonthSheet({
           >
             <View className="mb-4 flex-row items-center justify-between">
               <View>
-                <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                <Text className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
                   Copiar planejamento
                 </Text>
-                <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                <Text className="mt-1 text-sm text-slate-500 dark:text-slate-400">
                   Escolha um mês já planejado
                 </Text>
               </View>
-              <Pressable onPress={onClose} className="px-2 py-2">
-                <Text className="text-sm font-bold" style={{ color: colors.primary }}>Fechar</Text>
+              <Pressable
+                onPress={onClose}
+                disabled={isCopying}
+                className="px-2 py-2"
+                style={{ opacity: isCopying ? 0.5 : 1 }}
+              >
+                <Text className="text-base font-bold" style={{ color: colors.primary }}>
+                  Fechar
+                </Text>
               </Pressable>
             </View>
-            <ScrollView showsVerticalScrollIndicator={false}>
-              {months.map((item) => {
-                const [itemYear, itemMonth] = item.referenceMonth.split('-').map(Number);
-                const label = `${MONTH_NAMES_PT[itemMonth - 1]} ${itemYear}`;
-                const isPrevious = item.referenceMonth === previousMonth;
-                return (
-                  <Pressable
-                    key={item.referenceMonth}
-                    onPress={() => onSelect(item.referenceMonth)}
-                    accessibilityRole="button"
-                    className="mb-2 min-h-14 flex-row items-center rounded-2xl border px-4"
-                    style={{ borderColor: isPrevious ? colors.primary : colors.border, backgroundColor: colors.card }}
-                  >
-                    <CalendarDays size={19} color={isPrevious ? colors.primary : colors.textMuted} />
-                    <Text className="ml-3 flex-1 text-sm font-bold text-slate-900 dark:text-slate-100">
-                      {label}
-                    </Text>
-                    {isPrevious ? (
-                      <Text className="mr-2 text-[10px] font-extrabold text-primary">MÊS ANTERIOR</Text>
-                    ) : null}
-                  </Pressable>
-                );
-              })}
-              {months.length === 0 ? (
-                <Text className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                  Não há outros meses com planejamento salvo.
+
+            {isCopying ? (
+              <View className="items-center justify-center py-10">
+                <ActivityIndicator size="large" color={colors.primary} />
+                <Text className="mt-3 text-base font-bold text-slate-900 dark:text-slate-100">
+                  Copiando planejamento...
                 </Text>
-              ) : null}
-            </ScrollView>
+                <Text className="mt-1 text-center text-sm text-slate-500 dark:text-slate-400">
+                  Aguarde enquanto aplicamos os limites em {targetMonthTitle}.
+                </Text>
+              </View>
+            ) : selectedSourceMonth ? (
+              <View
+                className="rounded-2xl border p-4"
+                style={{ borderColor: colors.primary, backgroundColor: colors.card }}
+              >
+                <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                  Confirmar cópia do planejamento?
+                </Text>
+                <Text className="mt-2 text-base leading-6 text-slate-600 dark:text-slate-300">
+                  Deseja copiar os orçamentos de{' '}
+                  <Text className="font-bold text-slate-900 dark:text-slate-100">
+                    {formatMonthLabel(selectedSourceMonth)}
+                  </Text>{' '}
+                  para{' '}
+                  <Text className="font-bold text-slate-900 dark:text-slate-100">
+                    {targetMonthTitle}
+                  </Text>
+                  ?
+                </Text>
+                <View className="mt-5 flex-row gap-3">
+                  <Pressable
+                    onPress={() => setSelectedSourceMonth(null)}
+                    className="flex-1 items-center rounded-xl border py-4"
+                    style={{ borderColor: colors.border }}
+                  >
+                    <Text className="text-base font-bold text-slate-700 dark:text-slate-200">
+                      Voltar
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => onSelect(selectedSourceMonth)}
+                    className="flex-1 items-center rounded-xl bg-primary py-4"
+                  >
+                    <Text className="text-base font-extrabold text-white">Confirmar cópia</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : (
+              <ScrollView showsVerticalScrollIndicator={false}>
+                {months.map((item) => {
+                  const label = formatMonthLabel(item.referenceMonth);
+                  const isPrevious = item.referenceMonth === previousMonth;
+                  return (
+                    <Pressable
+                      key={item.referenceMonth}
+                      onPress={() => setSelectedSourceMonth(item.referenceMonth)}
+                      accessibilityRole="button"
+                      className="mb-2 min-h-[58px] flex-row items-center rounded-2xl border px-4"
+                      style={{
+                        borderColor: isPrevious ? colors.primary : colors.border,
+                        backgroundColor: colors.card,
+                      }}
+                    >
+                      <CalendarDays
+                        size={20}
+                        color={isPrevious ? colors.primary : colors.textMuted}
+                      />
+                      <Text className="ml-3 flex-1 text-base font-bold text-slate-900 dark:text-slate-100">
+                        {label}
+                      </Text>
+                      {isPrevious ? (
+                        <Text className="mr-2 text-xs font-extrabold text-primary">
+                          MÊS ANTERIOR
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+                {months.length === 0 ? (
+                  <Text className="py-8 text-center text-base text-slate-500 dark:text-slate-400">
+                    Não há outros meses com planejamento salvo.
+                  </Text>
+                ) : null}
+              </ScrollView>
+            )}
           </Animated.View>
         </View>
       </View>
@@ -1642,12 +2233,7 @@ function AnimatedAmountBar({
   useEffect(() => {
     progress.value = withTiming(Math.min(Math.max(width, 0), 100), { duration: 450 });
   }, [progress, width]);
-  return (
-    <Animated.View
-      className={className}
-      style={[{ backgroundColor: color }, animatedStyle]}
-    />
-  );
+  return <Animated.View className={className} style={[{ backgroundColor: color }, animatedStyle]} />;
 }
 
 function LegendItem({
@@ -1661,8 +2247,8 @@ function LegendItem({
 }) {
   return (
     <View className="flex-row items-center gap-1.5">
-      <View className="h-2 w-2 rounded-full" style={{ backgroundColor: color }} />
-      <Text className="text-[10px] font-medium" style={{ color: textColor }}>
+      <View className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: color }} />
+      <Text className="text-xs font-medium" style={{ color: textColor }}>
         {label}
       </Text>
     </View>
@@ -1681,17 +2267,12 @@ function BudgetRow({
   const Icon = getCategoryIcon(item.category.icon);
   const exceeded = item.totalSpent > item.limitAmount;
   const paidPercentage =
-    item.limitAmount > 0
-      ? Math.min((item.paidAmount / item.limitAmount) * 100, 100)
-      : 0;
+    item.limitAmount > 0 ? Math.min((item.paidAmount / item.limitAmount) * 100, 100) : 0;
   const pendingPercentage =
     item.limitAmount > 0
       ? Math.max(
           0,
-          Math.min(
-            (item.plannedOrPendingAmount / item.limitAmount) * 100,
-            100 - paidPercentage
-          )
+          Math.min((item.plannedOrPendingAmount / item.limitAmount) * 100, 100 - paidPercentage)
         )
       : 0;
   const paidColor = exceeded ? colors.expense : '#087F5B';
@@ -1699,44 +2280,44 @@ function BudgetRow({
 
   return (
     <Animated.View entering={FadeInDown.duration(180)}>
-    <Pressable
-      onPress={onPress}
-      className="mb-3 rounded-2xl bg-card-light p-4 active:opacity-80 dark:bg-card-dark"
-      style={{ borderWidth: 1, borderColor: colors.border }}
-    >
-      <View className="flex-row items-center">
-        <View
-          className="mr-3 h-10 w-10 items-center justify-center rounded-full"
-          style={{ backgroundColor: `${item.category.color}20` }}
-        >
-          {React.createElement(Icon, { size: 19, color: item.category.color })}
-        </View>
-        <View className="flex-1">
-          <Text className="text-sm font-bold text-slate-900 dark:text-slate-100" numberOfLines={1}>
-            {item.category.name}
-          </Text>
-          <Text
-            className="mt-0.5 text-xs font-semibold"
-            style={{ color: exceeded ? colors.expense : colors.textMuted }}
-          >
-            {exceeded
-              ? `Excedeu ${formatCurrencyBRL(Math.abs(item.remaining))}`
-              : `Restam ${formatCurrencyBRL(item.remaining)}`}
-          </Text>
-        </View>
-        <ChevronRight size={17} color={colors.textMuted} />
-      </View>
-      <View
-        className="mt-3 h-2 flex-row overflow-hidden rounded-full"
-        style={{ backgroundColor: colors.border }}
+      <Pressable
+        onPress={onPress}
+        className="mb-3 rounded-2xl p-4 active:opacity-80"
+        style={{ backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }}
       >
-        <AnimatedAmountBar width={paidPercentage} color={paidColor} className="h-full" />
-        <AnimatedAmountBar width={pendingPercentage} color={pendingColor} className="h-full" />
-      </View>
-      <Text className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
-        {formatCurrencyBRL(item.totalSpent)} gasto de {formatCurrencyBRL(item.limitAmount)}
-      </Text>
-    </Pressable>
+        <View className="flex-row items-center">
+          <View
+            className="mr-3 h-11 w-11 items-center justify-center rounded-full"
+            style={{ backgroundColor: `${item.category.color}20` }}
+          >
+            {React.createElement(Icon, { size: 21, color: item.category.color })}
+          </View>
+          <View className="flex-1">
+            <Text className="text-base font-bold text-slate-900 dark:text-slate-100" numberOfLines={1}>
+              {item.category.name}
+            </Text>
+            <Text
+              className="mt-0.5 text-sm font-semibold"
+              style={{ color: exceeded ? colors.expense : colors.textMuted }}
+            >
+              {exceeded
+                ? `Excedeu ${formatCurrencyBRL(Math.abs(item.remaining))}`
+                : `Restam ${formatCurrencyBRL(item.remaining)}`}
+            </Text>
+          </View>
+          <ChevronRight size={20} color={colors.textMuted} />
+        </View>
+        <View
+          className="mt-3 h-2.5 flex-row overflow-hidden rounded-full"
+          style={{ backgroundColor: colors.border }}
+        >
+          <AnimatedAmountBar width={paidPercentage} color={paidColor} className="h-full" />
+          <AnimatedAmountBar width={pendingPercentage} color={pendingColor} className="h-full" />
+        </View>
+        <Text className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+          {formatCurrencyBRL(item.totalSpent)} gasto de {formatCurrencyBRL(item.limitAmount)}
+        </Text>
+      </Pressable>
     </Animated.View>
   );
 }
@@ -1744,24 +2325,32 @@ function BudgetRow({
 function ModeOption({
   label,
   selected,
+  disabled,
   colors,
   onPress,
 }: {
   label: string;
   selected: boolean;
+  disabled?: boolean;
   colors: ReturnType<typeof useAppTheme>['colors'];
   onPress: () => void;
 }) {
   return (
-    <Pressable onPress={onPress} className="flex-row items-center justify-between rounded-xl px-3 py-2.5">
-      <Text className="text-sm text-slate-700 dark:text-slate-200">{label}</Text>
-      {selected ? <Check size={17} color={colors.primary} /> : null}
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      className="flex-row items-center justify-between rounded-xl px-3 py-3"
+      style={{ opacity: disabled ? 0.5 : 1 }}
+    >
+      <Text className="text-sm font-medium text-slate-700 dark:text-slate-200">{label}</Text>
+      {selected ? <Check size={18} color={colors.primary} /> : null}
     </Pressable>
   );
 }
 
 function BudgetEditorSheet({
   categories,
+  existingCategoryIds,
   budget,
   colors,
   onClose,
@@ -1770,6 +2359,7 @@ function BudgetEditorSheet({
   onManageCategories,
 }: {
   categories: Category[];
+  existingCategoryIds: Set<string>;
   budget: BudgetCategoryProgress | null;
   colors: ReturnType<typeof useAppTheme>['colors'];
   onClose: () => void;
@@ -1777,20 +2367,44 @@ function BudgetEditorSheet({
   onDelete?: () => void;
   onManageCategories: () => void;
 }) {
+  const { showToast } = useToast();
+  const availableCategories = useMemo(
+    () =>
+      budget
+        ? categories
+        : categories.filter((category) => !existingCategoryIds.has(category.id)),
+    [budget, categories, existingCategoryIds]
+  );
+
   const [categoryId, setCategoryId] = useState(
-    budget?.category.id ?? categories[0]?.id ?? ''
+    budget?.category.id ?? availableCategories[0]?.id ?? ''
   );
-  const [limit, setLimit] = useState(
-    numberToCurrencyMaskBRL(budget?.limitAmount ?? 0)
-  );
+  const [limit, setLimit] = useState(numberToCurrencyMaskBRL(budget?.limitAmount ?? 0));
   const [error, setError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
+  useEffect(() => {
+    if (budget) return;
+    if (availableCategories.length === 0) {
+      if (categoryId !== '') setCategoryId('');
+      return;
+    }
+    if (!availableCategories.some((c) => c.id === categoryId)) {
+      setCategoryId(availableCategories[0].id);
+    }
+  }, [availableCategories, budget, categoryId]);
+
+  const canSave = budget !== null || availableCategories.length > 0;
+
   async function handleSave() {
-    if (isSaving) return;
+    if (isSaving || !canSave) return;
     const parsedLimit = parseCurrencyMaskBRL(limit);
     if (!categoryId) {
       setError('Selecione uma categoria.');
+      return;
+    }
+    if (!budget && existingCategoryIds.has(categoryId)) {
+      setError('Esta categoria já possui um orçamento definido para este mês.');
       return;
     }
     if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
@@ -1805,7 +2419,11 @@ function BudgetEditorSheet({
       const message =
         saveError instanceof Error ? saveError.message : 'Não foi possível salvar o orçamento.';
       setError(message);
-      Alert.alert('Não foi possível salvar o orçamento', message);
+      showToast({
+        type: 'error',
+        title: 'Não foi possível salvar o orçamento',
+        message,
+      });
     } finally {
       setIsSaving(false);
     }
@@ -1829,7 +2447,7 @@ function BudgetEditorSheet({
             }}
             disabled={isSaving}
             accessibilityLabel="Fechar orçamento"
-            style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.6)' }]}
+            style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.65)' }]}
           />
           <KeyboardAvoidingView
             pointerEvents="box-none"
@@ -1850,10 +2468,10 @@ function BudgetEditorSheet({
               <SafeAreaView className="flex-1 px-5 pt-5" edges={['bottom']}>
                 <View className="mb-4 flex-row items-center justify-between">
                   <View className="flex-1 pr-3">
-                    <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                    <Text className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
                       {budget ? 'Editar orçamento' : 'Novo orçamento'}
                     </Text>
-                    <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    <Text className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
                       Defina o limite para este mês
                     </Text>
                   </View>
@@ -1863,9 +2481,10 @@ function BudgetEditorSheet({
                     }}
                     disabled={isSaving}
                     accessibilityLabel="Cancelar"
-                    className="h-10 w-10 items-center justify-center rounded-full bg-card-light dark:bg-card-dark"
+                    className="h-11 w-11 items-center justify-center rounded-full"
+                    style={{ backgroundColor: colors.card }}
                   >
-                    <Text className="text-xl text-slate-500 dark:text-slate-300">×</Text>
+                    <Text className="text-2xl text-slate-500 dark:text-slate-300">×</Text>
                   </Pressable>
                 </View>
 
@@ -1879,33 +2498,49 @@ function BudgetEditorSheet({
                     label="Limite mensal"
                     value={parseCurrencyMaskBRL(limit)}
                     onChangeValue={(value) => setLimit(numberToCurrencyMaskBRL(value))}
-                    className="mb-4 h-16 justify-center rounded-2xl border border-slate-200 bg-card-light px-4 dark:border-slate-700 dark:bg-card-dark"
+                    className="mb-4 h-16 justify-center rounded-2xl border px-4"
                     valueClassName="text-2xl font-extrabold text-slate-900 dark:text-slate-100"
                   />
-                  <Text className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  <Text className="mb-2 text-sm font-semibold text-slate-500 dark:text-slate-400">
                     Categoria de despesa
                   </Text>
                   {budget ? (
-                    <View className="mb-5 flex-row items-center rounded-2xl bg-card-light p-3 dark:bg-card-dark">
+                    <View
+                      className="mb-5 flex-row items-center rounded-2xl p-3.5"
+                      style={{ backgroundColor: colors.card }}
+                    >
                       <CategoryBadge category={budget.category} />
-                      <Text className="ml-3 text-sm font-bold text-slate-900 dark:text-slate-100">
+                      <Text className="ml-3 text-base font-bold text-slate-900 dark:text-slate-100">
                         {budget.category.name}
                       </Text>
                     </View>
-                  ) : categories.length === 0 ? (
-                    <View className="mb-5 items-center rounded-2xl bg-card-light px-4 py-6 dark:bg-card-dark">
-                      <Text className="text-center text-sm font-semibold text-slate-800 dark:text-slate-100">
-                        Nenhuma categoria de despesa disponível
+                  ) : availableCategories.length === 0 ? (
+                    <View
+                      className="mb-5 items-center rounded-2xl px-4 py-6"
+                      style={{ backgroundColor: colors.card }}
+                    >
+                      <Text className="text-center text-base font-semibold text-slate-800 dark:text-slate-100">
+                        {categories.length === 0
+                          ? 'Nenhuma categoria de despesa disponível'
+                          : 'Todas as categorias já possuem orçamento neste mês'}
                       </Text>
-                      <Pressable onPress={onManageCategories} className="mt-3 rounded-full bg-primary/10 px-4 py-2">
-                        <Text className="text-xs font-bold text-primary dark:text-primary-light">
+                      {categories.length > 0 ? (
+                        <Text className="mt-1 text-center text-sm text-slate-500 dark:text-slate-400">
+                          Toque em uma categoria na lista do planejamento para editar o limite dela.
+                        </Text>
+                      ) : null}
+                      <Pressable
+                        onPress={onManageCategories}
+                        className="mt-3 rounded-full bg-primary/10 px-4 py-2.5"
+                      >
+                        <Text className="text-sm font-bold text-primary dark:text-primary-light">
                           Gerenciar categorias
                         </Text>
                       </Pressable>
                     </View>
                   ) : (
                     <View className="mb-5 flex-row flex-wrap gap-2">
-                      {categories.map((category) => {
+                      {availableCategories.map((category) => {
                         const selected = category.id === categoryId;
                         return (
                           <CategoryChoice
@@ -1919,25 +2554,25 @@ function BudgetEditorSheet({
                       })}
                     </View>
                   )}
-                  {error ? <Text className="mt-2 text-xs text-expense">{error}</Text> : null}
+                  {error ? <Text className="mt-2 text-sm text-expense">{error}</Text> : null}
 
                   {onDelete ? (
                     <Pressable
                       onPress={onDelete}
-                      className="mt-5 flex-row items-center justify-center gap-2 rounded-2xl border border-expense/30 py-3"
+                      className="mt-5 flex-row items-center justify-center gap-2 rounded-2xl border border-expense/30 py-3.5"
                     >
-                      <Trash2 size={16} color={colors.expense} />
-                      <Text className="text-sm font-bold text-expense">Remover orçamento</Text>
+                      <Trash2 size={18} color={colors.expense} />
+                      <Text className="text-base font-bold text-expense">Remover orçamento</Text>
                     </Pressable>
                   ) : null}
                 </CalculatorScrollView>
                 <Pressable
                   onPress={() => void handleSave()}
-                  disabled={isSaving || categories.length === 0}
+                  disabled={isSaving || !canSave}
                   className="mb-3 items-center rounded-2xl bg-primary py-4 active:opacity-80"
-                  style={{ opacity: isSaving || categories.length === 0 ? 0.6 : 1 }}
+                  style={{ opacity: isSaving || !canSave ? 0.6 : 1 }}
                 >
-                  <Text className="text-sm font-extrabold text-white">
+                  <Text className="text-base font-extrabold text-white">
                     {isSaving ? 'SALVANDO...' : budget ? 'SALVAR ALTERAÇÕES' : 'DEFINIR ORÇAMENTO'}
                   </Text>
                 </Pressable>
@@ -1957,7 +2592,7 @@ function CategoryBadge({ category }: { category: Pick<Category, 'color' | 'icon'
       className="h-10 w-10 items-center justify-center rounded-full"
       style={{ backgroundColor: `${category.color}20` }}
     >
-      {React.createElement(Icon, { size: 18, color: category.color })}
+      {React.createElement(Icon, { size: 19, color: category.color })}
     </View>
   );
 }
@@ -1976,7 +2611,7 @@ function CategoryChoice({
   return (
     <Pressable
       onPress={onPress}
-      className="flex-row items-center gap-2 rounded-full border px-3 py-2"
+      className="flex-row items-center gap-2 rounded-full border px-3.5 py-2"
       style={{
         borderColor: selected ? category.color : colors.border,
         backgroundColor: selected ? `${category.color}16` : colors.card,
@@ -1984,7 +2619,7 @@ function CategoryChoice({
     >
       <CategoryBadge category={category} />
       <Text
-        className="max-w-[135px] text-xs font-semibold"
+        className="max-w-[150px] text-sm font-semibold"
         style={{ color: selected ? category.color : colors.text }}
         numberOfLines={1}
       >

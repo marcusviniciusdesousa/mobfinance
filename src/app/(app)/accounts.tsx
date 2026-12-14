@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import {
   ActivityIndicator,
-  Alert,
   BackHandler,
   KeyboardAvoidingView,
   Platform,
@@ -22,6 +21,7 @@ import {
   CalculatorAmountField,
   CalculatorScrollView,
 } from '@/components/common/CustomCalculatorKeyboard';
+import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
 import {
   ArrowLeft,
   ChevronDown,
@@ -35,6 +35,7 @@ import {
 import { BankBadge } from '@/components/accounts/BankBadge';
 import { CreateAccountModal } from '@/components/accounts/CreateAccountModal';
 import { BRAZILIAN_BANKS, getBankPreset } from '@/constants/banks';
+import { ENTITY_COLOR_PALETTE } from '@/constants/categoryIcons';
 import {
   adjustAccountBalance,
   clearAccountRecords,
@@ -71,21 +72,6 @@ const ACCOUNT_TYPE_OPTIONS: { label: string; value: AccountType }[] = [
   { label: 'Outra', value: 'other' },
 ];
 
-const ACCOUNT_COLORS = [
-  '#5E35B1',
-  '#7E57C2',
-  '#3949AB',
-  '#1E88E5',
-  '#00897B',
-  '#26A69A',
-  '#43A047',
-  '#7CB342',
-  '#F9A825',
-  '#EF6C00',
-  '#E53935',
-  '#8D6E63',
-];
-
 // Lista de bancos derivada do catálogo `@/constants/banks` (assume Record<código, preset com `name`>).
 const BANK_OPTIONS: { code: string; name: string }[] = Object.entries(BRAZILIAN_BANKS).map(
   ([code, preset]) => ({ code, name: (preset as { name: string }).name })
@@ -112,6 +98,7 @@ export default function AccountsScreen() {
   const userId = user?.id;
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
+  const { showToast } = useToast();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [monthTransactions, setMonthTransactions] = useState<Transaction[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -148,16 +135,17 @@ export default function AccountsScreen() {
         setAccounts([]);
         setMonthTransactions([]);
         setLoadError('Não foi possível carregar as contas. Tente novamente.');
-        Alert.alert(
-          'Erro ao carregar contas',
-          error instanceof Error ? error.message : 'Tente novamente.'
-        );
+        showToast({
+          type: 'error',
+          title: 'Erro ao carregar contas',
+          message: error instanceof Error ? error.message : 'Tente novamente.',
+        });
       } finally {
         setIsLoading(false);
         setRefreshing(false);
       }
     },
-    [userId]
+    [showToast, userId]
   );
 
   useFocusEffect(
@@ -233,26 +221,46 @@ export default function AccountsScreen() {
     setSelectedAccountId(account.id);
   }, []);
 
+  const cardSurfaceStyle = {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+  } as const;
+
   return (
-    <SafeAreaView className="flex-1 bg-background-light dark:bg-background-dark" edges={[]}>
+    <SafeAreaView
+      className="flex-1"
+      style={{ backgroundColor: colors.background }}
+      edges={[]}
+    >
+      {/* Cabeçalho integrado ao fundo neutro (estilo Mobills) */}
       <View
-        className="flex-row items-center justify-between bg-primary px-4 pb-5"
-        style={{ paddingTop: Math.max(insets.top, 20) + 10 }}
+        className="flex-row items-center justify-between px-5 pb-4"
+        style={{
+          paddingTop: Math.max(insets.top, 20) + 10,
+          backgroundColor: colors.background,
+        }}
       >
         <Pressable
           onPress={() => router.back()}
+          accessibilityRole="button"
           accessibilityLabel="Voltar"
-          className="h-10 w-10 items-center justify-center rounded-full bg-white/15"
+          className="h-12 w-12 items-center justify-center rounded-full active:opacity-70"
+          style={cardSurfaceStyle}
         >
-          <ArrowLeft size={20} color="#FFFFFF" />
+          <ArrowLeft size={22} color={colors.text} />
         </Pressable>
-        <Text className="text-xl font-extrabold text-white">Contas</Text>
+        <Text className="text-2xl font-extrabold" style={{ color: colors.text }}>
+          Contas
+        </Text>
         <Pressable
           onPress={() => setCreateVisible(true)}
+          accessibilityRole="button"
           accessibilityLabel="Adicionar conta"
-          className="h-10 w-10 items-center justify-center rounded-full bg-white/15"
+          className="h-12 w-12 items-center justify-center rounded-full active:opacity-80"
+          style={{ backgroundColor: colors.primary }}
         >
-          <Plus size={22} color="#FFFFFF" />
+          <Plus size={24} color="#FFFFFF" />
         </Pressable>
       </View>
 
@@ -272,35 +280,67 @@ export default function AccountsScreen() {
         <View className="mb-5 flex-row gap-3">
           <Animated.View
             entering={FadeInDown.duration(220)}
-            className="flex-1 rounded-3xl bg-primary p-4"
+            className="flex-1 rounded-3xl p-4"
+            style={cardSurfaceStyle}
           >
             <View className="flex-row items-center gap-2">
-              <Wallet size={16} color="#FFFFFF" />
-              <Text className="text-xs font-semibold uppercase tracking-wide text-white/80">
+              <View
+                className="h-8 w-8 items-center justify-center rounded-full"
+                style={{ backgroundColor: colors.primarySoft }}
+              >
+                <Wallet size={17} color={colors.primary} />
+              </View>
+              <Text
+                className="text-xs font-bold uppercase tracking-wide"
+                style={{ color: colors.textMuted }}
+              >
                 Saldo atual
               </Text>
             </View>
-            <Text className="mt-3 text-xl font-extrabold text-white" numberOfLines={1}>
+            <Text
+              className={`mt-3 text-2xl font-extrabold ${
+                consolidatedBalance < 0 ? 'text-expense' : ''
+              }`}
+              style={consolidatedBalance >= 0 ? { color: colors.text } : undefined}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+            >
               {formatCurrencyBRL(consolidatedBalance)}
             </Text>
-            <Text className="mt-1 text-[10px] text-white/70">Saldo consolidado</Text>
+            <Text className="mt-1 text-xs" style={{ color: colors.textMuted }}>
+              Saldo consolidado
+            </Text>
           </Animated.View>
           <Animated.View
             entering={FadeInDown.delay(60).duration(220)}
-            className="flex-1 rounded-3xl bg-card-light p-4 dark:bg-card-dark"
+            className="flex-1 rounded-3xl p-4"
+            style={cardSurfaceStyle}
           >
-            <Text className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-              Saldo previsto
-            </Text>
+            <View className="flex-row items-center gap-2">
+              <View
+                className="h-8 w-8 items-center justify-center rounded-full"
+                style={{ backgroundColor: `${colors.income}18` }}
+              >
+                <Wallet size={17} color={colors.income} />
+              </View>
+              <Text
+                className="text-xs font-bold uppercase tracking-wide"
+                style={{ color: colors.textMuted }}
+              >
+                Saldo previsto
+              </Text>
+            </View>
             <Text
-              className={`mt-3 text-xl font-extrabold ${
-                forecastedBalance < 0 ? 'text-expense' : 'text-slate-900 dark:text-slate-100'
+              className={`mt-3 text-2xl font-extrabold ${
+                forecastedBalance < 0 ? 'text-expense' : ''
               }`}
+              style={forecastedBalance >= 0 ? { color: colors.text } : undefined}
               numberOfLines={1}
+              adjustsFontSizeToFit
             >
               {formatCurrencyBRL(forecastedBalance)}
             </Text>
-            <Text className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+            <Text className="mt-1 text-xs" style={{ color: colors.textMuted }}>
               Com pendências do mês
             </Text>
           </Animated.View>
@@ -311,11 +351,12 @@ export default function AccountsScreen() {
             <ActivityIndicator color={colors.primary} />
           </View>
         ) : loadError ? (
-          <View className="items-center rounded-3xl bg-card-light px-5 py-8 dark:bg-card-dark">
-            <Text className="text-center text-sm font-medium text-expense">{loadError}</Text>
+          <View className="items-center rounded-3xl px-5 py-8" style={cardSurfaceStyle}>
+            <Text className="text-center text-base font-medium text-expense">{loadError}</Text>
             <Pressable
               onPress={() => void loadAccounts('initial')}
-              className="mt-4 rounded-full bg-primary/10 px-4 py-2"
+              className="mt-4 min-h-[44px] items-center justify-center rounded-full px-5 py-2.5"
+              style={{ backgroundColor: colors.primarySoft }}
             >
               <Text className="text-sm font-bold text-primary dark:text-primary-light">
                 Tentar novamente
@@ -325,15 +366,19 @@ export default function AccountsScreen() {
         ) : activeAccounts.length === 0 ? (
           <Pressable
             onPress={() => setCreateVisible(true)}
-            className="mb-5 items-center rounded-3xl border border-dashed border-slate-300 bg-card-light px-6 py-9 dark:border-slate-700 dark:bg-card-dark"
+            className="mb-5 items-center rounded-3xl border border-dashed px-6 py-10 active:opacity-80"
+            style={{ borderColor: colors.border, backgroundColor: colors.card }}
           >
-            <View className="mb-3 h-12 w-12 items-center justify-center rounded-full bg-primary/10">
-              <Plus size={22} color={colors.primary} />
+            <View
+              className="mb-3 h-14 w-14 items-center justify-center rounded-full"
+              style={{ backgroundColor: colors.primarySoft }}
+            >
+              <Plus size={26} color={colors.primary} />
             </View>
-            <Text className="text-center text-base font-bold text-slate-900 dark:text-slate-100">
+            <Text className="text-center text-lg font-bold" style={{ color: colors.text }}>
               Adicione sua primeira conta
             </Text>
-            <Text className="mt-1 text-center text-xs text-slate-500 dark:text-slate-400">
+            <Text className="mt-1.5 text-center text-sm" style={{ color: colors.textMuted }}>
               Cadastre um banco, carteira ou conta de investimento.
             </Text>
           </Pressable>
@@ -345,20 +390,21 @@ export default function AccountsScreen() {
           <View className="mt-2">
             <Pressable
               onPress={() => setArchivedExpanded((expanded) => !expanded)}
-              className="mb-3 flex-row items-center justify-between rounded-2xl bg-card-light px-4 py-4 dark:bg-card-dark"
+              className="mb-3 min-h-[60px] flex-row items-center justify-between rounded-2xl px-4 py-4"
+              style={cardSurfaceStyle}
             >
               <View>
-                <Text className="text-sm font-bold text-slate-800 dark:text-slate-200">
+                <Text className="text-base font-bold" style={{ color: colors.text }}>
                   Contas Arquivadas
                 </Text>
-                <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                <Text className="mt-0.5 text-sm" style={{ color: colors.textMuted }}>
                   {archivedAccounts.length} conta{archivedAccounts.length === 1 ? '' : 's'}
                 </Text>
               </View>
               {archivedExpanded ? (
-                <ChevronUp size={18} color={colors.textMuted} />
+                <ChevronUp size={20} color={colors.textMuted} />
               ) : (
-                <ChevronDown size={18} color={colors.textMuted} />
+                <ChevronDown size={20} color={colors.textMuted} />
               )}
             </Pressable>
             {archivedExpanded ? (
@@ -397,15 +443,27 @@ function AccountList({
   accounts: Account[];
   onSelect: (account: Account) => void;
 }) {
+  const { colors } = useAppTheme();
+
   return (
-    <View className="mb-4 overflow-hidden rounded-3xl bg-card-light dark:bg-card-dark">
+    <View
+      className="mb-4 overflow-hidden rounded-3xl"
+      style={{
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.card,
+      }}
+    >
       {accounts.map((account, index) => (
         <Animated.View
           key={account.id}
           entering={FadeInDown.delay(Math.min(index, 8) * 40).duration(220)}
-          className={`flex-row items-center px-4 py-4 ${
-            index < accounts.length - 1 ? 'border-b border-slate-100 dark:border-slate-700' : ''
-          }`}
+          className="min-h-[76px] flex-row items-center px-4 py-4"
+          style={
+            index < accounts.length - 1
+              ? { borderBottomWidth: 1, borderBottomColor: colors.border }
+              : undefined
+          }
         >
           <Pressable
             onPress={() => onSelect(account)}
@@ -418,20 +476,24 @@ function AccountList({
               colorOverride={account.color}
               size="md"
             />
-            <View className="ml-3 flex-1 pr-2">
+            <View className="ml-3.5 flex-1 pr-2">
               <Text
-                className="text-base font-bold text-slate-900 dark:text-slate-100"
+                className="text-base font-bold"
+                style={{ color: colors.text }}
                 numberOfLines={1}
               >
                 {account.name}
               </Text>
               <View className="mt-1 flex-row flex-wrap items-center gap-1.5">
-                <Text className="text-xs text-slate-500 dark:text-slate-400">
+                <Text className="text-sm" style={{ color: colors.textMuted }}>
                   {ACCOUNT_TYPE_LABELS[account.type]}
                 </Text>
                 {!account.include_in_total ? (
-                  <View className="rounded-full bg-slate-100 px-2 py-0.5 dark:bg-slate-700">
-                    <Text className="text-[10px] font-medium text-slate-500 dark:text-slate-300">
+                  <View
+                    className="rounded-full px-2.5 py-0.5"
+                    style={{ backgroundColor: colors.background }}
+                  >
+                    <Text className="text-xs font-medium" style={{ color: colors.textMuted }}>
                       Fora do saldo total
                     </Text>
                   </View>
@@ -439,9 +501,10 @@ function AccountList({
               </View>
             </View>
             <Text
-              className={`text-base font-bold ${
-                account.current_balance < 0 ? 'text-expense' : 'text-slate-900 dark:text-slate-100'
+              className={`text-lg font-extrabold ${
+                account.current_balance < 0 ? 'text-expense' : ''
               }`}
+              style={account.current_balance >= 0 ? { color: colors.text } : undefined}
               numberOfLines={1}
             >
               {formatCurrencyBRL(account.current_balance)}
@@ -451,9 +514,11 @@ function AccountList({
             onPress={() => onSelect(account)}
             accessibilityLabel={`Ações da conta ${account.name}`}
             hitSlop={8}
-            className="ml-2 h-10 w-8 items-center justify-center rounded-full active:bg-primary/10"
+            className="ml-2 h-11 w-9 items-center justify-center rounded-full active:opacity-70"
           >
-            <Text className="text-2xl leading-7 text-slate-500 dark:text-slate-400">⋮</Text>
+            <Text className="text-2xl leading-7" style={{ color: colors.textMuted }}>
+              ⋮
+            </Text>
           </Pressable>
         </Animated.View>
       ))}
@@ -474,6 +539,8 @@ function AccountDetailsModal({
 }) {
   const { colors } = useAppTheme();
   const router = useRouter();
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const [currentAccount, setCurrentAccount] = useState(account);
   const [countsResult, setCountsResult] = useState<{
     total: number | null;
@@ -528,7 +595,11 @@ function AccountDetailsModal({
     if (isBusy) return;
     const balance = parseCurrencyMaskBRL(newBalance);
     if (!Number.isFinite(balance)) {
-      Alert.alert('Saldo inválido', 'Informe o saldo atual da conta em reais.');
+      showToast({
+        type: 'error',
+        title: 'Saldo inválido',
+        message: 'Informe o saldo atual da conta em reais.',
+      });
       return;
     }
     setIsBusy(true);
@@ -545,77 +616,87 @@ function AccountDetailsModal({
       setNewBalance(numberToCurrencyMaskBRL(balance));
       setIsAdjusting(false);
       await onUpdated();
+      showToast({
+        type: 'success',
+        title: 'Saldo reajustado',
+        message: 'O saldo da conta foi atualizado.',
+      });
     } catch (error) {
-      Alert.alert(
-        'Não foi possível reajustar o saldo',
-        error instanceof Error ? error.message : 'Tente novamente.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível reajustar o saldo',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     } finally {
       setIsBusy(false);
     }
   }
 
-  function confirmClearRecords() {
-    Alert.alert(
-      'Limpar registros da conta?',
-      'Todas as movimentações desta conta serão removidas e o saldo voltará ao valor inicial. Deseja continuar?',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Limpar registros',
-          style: 'destructive',
-          onPress: async () => {
-            setIsBusy(true);
-            try {
-              const removed = countsResult.total ?? 0;
-              await clearAccountRecords(currentAccount.id, userId);
-              setCurrentAccount((current) => ({
-                ...current,
-                current_balance: current.initial_balance,
-              }));
-              setCountsResult({ total: 0, error: null });
-              await onUpdated();
-              Alert.alert('Registros limpos', `${removed} movimentação(ões) removida(s).`);
-            } catch (error) {
-              Alert.alert(
-                'Não foi possível limpar os registros',
-                error instanceof Error ? error.message : 'Tente novamente.'
-              );
-            } finally {
-              setIsBusy(false);
-            }
-          },
-        },
-      ]
-    );
+  async function confirmClearRecords() {
+    const accepted = await confirm({
+      title: 'Limpar registros da conta?',
+      message:
+        'Todas as movimentações desta conta serão removidas e o saldo voltará ao valor inicial. Deseja continuar?',
+      confirmText: 'Limpar registros',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!accepted) return;
+
+    setIsBusy(true);
+    try {
+      const removed = countsResult.total ?? 0;
+      await clearAccountRecords(currentAccount.id, userId);
+      setCurrentAccount((current) => ({
+        ...current,
+        current_balance: current.initial_balance,
+      }));
+      setCountsResult({ total: 0, error: null });
+      await onUpdated();
+      showToast({
+        type: 'success',
+        title: 'Registros limpos',
+        message: `${removed} movimentação(ões) removida(s).`,
+      });
+    } catch (error) {
+      showToast({
+        type: 'error',
+        title: 'Não foi possível limpar os registros',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
   }
 
-  function confirmDelete() {
-    Alert.alert(
-      'Excluir conta?',
-      'A conta, todos os seus lançamentos, transferências e vínculos serão removidos permanentemente em efeito cascata.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Excluir conta',
-          style: 'destructive',
-          onPress: async () => {
-            setIsBusy(true);
-            try {
-              await deleteAccount(currentAccount.id, userId);
-              await onUpdated();
-              onClose();
-            } catch (error) {
-              Alert.alert(
-                'Não foi possível excluir a conta',
-                error instanceof Error ? error.message : 'Tente novamente.'
-              );
-              setIsBusy(false);
-            }
-          },
-        },
-      ]
-    );
+  async function confirmDelete() {
+    const accepted = await confirm({
+      title: 'Excluir conta?',
+      message:
+        'A conta, todos os seus lançamentos, transferências e vínculos serão removidos permanentemente em efeito cascata.',
+      confirmText: 'Excluir conta',
+      cancelText: 'Cancelar',
+      destructive: true,
+    });
+    if (!accepted) return;
+
+    setIsBusy(true);
+    try {
+      await deleteAccount(currentAccount.id, userId);
+      await onUpdated();
+      showToast({
+        type: 'success',
+        title: 'Conta excluída',
+      });
+      onClose();
+    } catch (error) {
+      showToast({
+        type: 'error',
+        title: 'Não foi possível excluir a conta',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
+      setIsBusy(false);
+    }
   }
 
   function openCard(cardId: string) {
@@ -627,6 +708,12 @@ function AccountDetailsModal({
     ? getBankPreset(currentAccount.bank_code).name
     : 'Conta manual';
 
+  const cardSurfaceStyle = {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+  } as const;
+
   return (
     <View
       pointerEvents="box-none"
@@ -635,7 +722,7 @@ function AccountDetailsModal({
       <Pressable
         onPress={onClose}
         accessibilityLabel="Fechar detalhes da conta"
-        style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.6)' }]}
+        style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.65)' }]}
       />
       <KeyboardAvoidingView
         pointerEvents="box-none"
@@ -668,34 +755,45 @@ function AccountDetailsModal({
                   size="md"
                 />
                 <View className="flex-1">
-                  <Text className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                  <Text className="text-xl font-bold" style={{ color: colors.text }}>
                     Detalhes da Conta
                   </Text>
-                  <Text className="text-xs text-slate-500 dark:text-slate-400" numberOfLines={1}>
+                  <Text className="text-sm" style={{ color: colors.textMuted }} numberOfLines={1}>
                     {currentAccount.name}
                   </Text>
                 </View>
                 <Pressable
                   onPress={onClose}
                   accessibilityLabel="Fechar detalhes"
-                  className="h-9 w-9 items-center justify-center rounded-full bg-card-light dark:bg-card-dark"
+                  className="h-11 w-11 items-center justify-center rounded-full"
+                  style={cardSurfaceStyle}
                 >
-                  <Text className="text-lg text-slate-500 dark:text-slate-300">×</Text>
+                  <Text className="text-xl" style={{ color: colors.textMuted }}>
+                    ×
+                  </Text>
                 </Pressable>
               </View>
 
-              <View className="mb-4 items-center rounded-3xl bg-primary px-5 py-6">
-                <Text className="text-xs font-semibold uppercase tracking-wide text-white/75">
+              <View className="mb-4 items-center rounded-3xl px-5 py-6" style={cardSurfaceStyle}>
+                <Text
+                  className="text-xs font-bold uppercase tracking-wide"
+                  style={{ color: colors.textMuted }}
+                >
                   Saldo atual
                 </Text>
-                <Text className="mt-2 text-3xl font-extrabold text-white">
+                <Text
+                  className={`mt-2 text-4xl font-extrabold ${
+                    currentAccount.current_balance < 0 ? 'text-expense' : ''
+                  }`}
+                  style={currentAccount.current_balance >= 0 ? { color: colors.text } : undefined}
+                >
                   {formatCurrencyBRL(currentAccount.current_balance)}
                 </Text>
               </View>
 
               <Pressable
                 onPress={toggleAdjusting}
-                className="mb-4 items-center rounded-2xl bg-primary py-4 active:opacity-80"
+                className="mb-4 min-h-[52px] items-center justify-center rounded-2xl bg-primary py-4 active:opacity-80"
               >
                 <Text className="text-sm font-extrabold tracking-wide text-white">
                   {isAdjusting ? 'CANCELAR REAJUSTE' : 'REAJUSTAR SALDO'}
@@ -703,27 +801,28 @@ function AccountDetailsModal({
               </Pressable>
 
               {isAdjusting ? (
-                <View className="mb-5 rounded-2xl bg-card-light p-4 dark:bg-card-dark">
+                <View className="mb-5 rounded-2xl p-4" style={cardSurfaceStyle}>
                   <CalculatorAmountField
                     label="Novo saldo real"
                     value={parseCurrencyMaskBRL(newBalance)}
                     onChangeValue={(value) => setNewBalance(numberToCurrencyMaskBRL(value))}
-                    className="rounded-xl border border-slate-200 bg-background-light px-4 py-3 dark:border-slate-700 dark:bg-background-dark"
-                    valueClassName="text-lg font-bold text-slate-900 dark:text-slate-100"
+                    className="rounded-xl border px-4 py-3"
+                    valueClassName="text-xl font-bold text-slate-900 dark:text-slate-100"
                   />
                   <Pressable
                     onPress={() => void handleAdjustBalance()}
                     disabled={isBusy}
-                    className="mt-3 items-center rounded-xl bg-primary/10 py-3"
+                    className="mt-3 min-h-[48px] items-center justify-center rounded-xl py-3"
+                    style={{ backgroundColor: colors.primarySoft }}
                   >
-                    <Text className="text-sm font-bold text-primary dark:text-primary-light">
+                    <Text className="text-base font-bold" style={{ color: colors.primary }}>
                       Confirmar reajuste
                     </Text>
                   </Pressable>
                 </View>
               ) : null}
 
-              <View className="mb-4 rounded-2xl bg-card-light px-4 dark:bg-card-dark">
+              <View className="mb-4 rounded-2xl px-4" style={cardSurfaceStyle}>
                 <DetailRow label="Instituição bancária" value={institutionName} />
                 <DetailRow label="Tipo da conta" value={ACCOUNT_TYPE_LABELS[currentAccount.type]} />
                 <DetailRow
@@ -732,12 +831,12 @@ function AccountDetailsModal({
                 />
               </View>
 
-              <View className="mb-4 rounded-2xl bg-card-light p-4 dark:bg-card-dark">
-                <Text className="mb-3 text-sm font-bold text-slate-900 dark:text-slate-100">
+              <View className="mb-4 rounded-2xl p-4" style={cardSurfaceStyle}>
+                <Text className="mb-3 text-base font-bold" style={{ color: colors.text }}>
                   Movimentações
                 </Text>
                 {countsResult.error ? (
-                  <Text className="text-xs text-expense">{countsResult.error}</Text>
+                  <Text className="text-sm text-expense">{countsResult.error}</Text>
                 ) : (
                   <View className="flex-row justify-between">
                     <CountItem label="Total de lançamentos" count={countsResult.total ?? 0} />
@@ -755,21 +854,22 @@ function AccountDetailsModal({
                 onUpdated={onUpdated}
               />
               <Pressable
-                onPress={confirmClearRecords}
+                onPress={() => void confirmClearRecords()}
                 disabled={isBusy}
-                className="mb-3 flex-row items-center justify-center gap-2 rounded-2xl border border-slate-300 py-3.5 dark:border-slate-700"
+                className="mb-3 min-h-[52px] flex-row items-center justify-center gap-2 rounded-2xl border py-3.5"
+                style={{ borderColor: colors.border, backgroundColor: colors.card }}
               >
-                <RotateCcw size={17} color={colors.primary} />
-                <Text className="text-sm font-bold text-primary dark:text-primary-light">
+                <RotateCcw size={18} color={colors.primary} />
+                <Text className="text-base font-bold" style={{ color: colors.primary }}>
                   Limpar registros da conta
                 </Text>
               </Pressable>
               <Pressable
-                onPress={confirmDelete}
+                onPress={() => void confirmDelete()}
                 disabled={isBusy}
-                className="mb-3 items-center rounded-2xl border border-expense/40 py-3.5"
+                className="mb-3 min-h-[52px] items-center justify-center rounded-2xl border border-expense/40 py-3.5"
               >
-                <Text className="text-sm font-bold text-expense">Excluir conta</Text>
+                <Text className="text-base font-bold text-expense">Excluir conta</Text>
               </Pressable>
             </CalculatorScrollView>
           </SafeAreaView>
@@ -827,19 +927,26 @@ function LinkedCardsSection({
   }, [accountId, userId]);
 
   return (
-    <View className="mb-4 rounded-2xl bg-card-light p-4 dark:bg-card-dark">
+    <View
+      className="mb-4 rounded-2xl p-4"
+      style={{
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.card,
+      }}
+    >
       <View className="mb-3 flex-row items-center gap-2">
-        <CreditCardIcon size={18} color={colors.primary} />
-        <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
+        <CreditCardIcon size={19} color={colors.primary} />
+        <Text className="text-base font-bold" style={{ color: colors.text }}>
           Cartões vinculados a esta conta
         </Text>
       </View>
       {result.loading ? (
         <ActivityIndicator color={colors.primary} />
       ) : result.error ? (
-        <Text className="text-xs text-expense">{result.error}</Text>
+        <Text className="text-sm text-expense">{result.error}</Text>
       ) : result.items.length === 0 ? (
-        <Text className="text-xs text-slate-500 dark:text-slate-400">
+        <Text className="text-sm" style={{ color: colors.textMuted }}>
           Nenhum cartão de crédito está vinculado a esta conta.
         </Text>
       ) : (
@@ -850,27 +957,27 @@ function LinkedCardsSection({
                 onPress={() => onOpenCard(card.id)}
                 accessibilityRole="button"
                 accessibilityLabel={`Abrir cartão ${card.name}`}
-                className="flex-row items-center rounded-2xl border px-3 py-3 active:opacity-70"
+                className="flex-row items-center rounded-2xl border px-3.5 py-3.5 active:opacity-70"
                 style={{ borderColor: colors.border }}
               >
                 <View
-                  className="h-10 w-10 items-center justify-center rounded-full"
+                  className="h-11 w-11 items-center justify-center rounded-full"
                   style={{ backgroundColor: card.color }}
                 >
-                  <CreditCardIcon size={19} color="#FFFFFF" />
+                  <CreditCardIcon size={20} color="#FFFFFF" />
                 </View>
                 <View className="ml-3 flex-1">
-                  <Text className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  <Text className="text-base font-bold" style={{ color: colors.text }}>
                     {card.name}
                   </Text>
-                  <Text className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  <Text className="mt-1 text-sm" style={{ color: colors.textMuted }}>
                     Faturas pendentes: {formatCurrencyBRL(usedLimit)}
                   </Text>
-                  <Text className="text-xs font-semibold" style={{ color: colors.primary }}>
+                  <Text className="text-sm font-semibold" style={{ color: colors.primary }}>
                     Limite disponível: {formatCurrencyBRL(availableLimit)}
                   </Text>
                 </View>
-                <ChevronRight size={17} color={colors.textMuted} />
+                <ChevronRight size={19} color={colors.textMuted} />
               </Pressable>
             </Animated.View>
           ))}
@@ -881,10 +988,19 @@ function LinkedCardsSection({
 }
 
 function DetailRow({ label, value }: { label: string; value: string }) {
+  const { colors } = useAppTheme();
   return (
-    <View className="flex-row items-center justify-between border-b border-slate-100 py-3.5 last:border-0 dark:border-slate-700">
-      <Text className="text-xs text-slate-500 dark:text-slate-400">{label}</Text>
-      <Text className="ml-4 flex-1 text-right text-xs font-semibold text-slate-900 dark:text-slate-100">
+    <View
+      className="flex-row items-center justify-between py-4"
+      style={{ borderBottomWidth: 1, borderBottomColor: colors.border }}
+    >
+      <Text className="text-sm" style={{ color: colors.textMuted }}>
+        {label}
+      </Text>
+      <Text
+        className="ml-4 flex-1 text-right text-sm font-semibold"
+        style={{ color: colors.text }}
+      >
         {value}
       </Text>
     </View>
@@ -892,10 +1008,15 @@ function DetailRow({ label, value }: { label: string; value: string }) {
 }
 
 function CountItem({ label, count }: { label: string; count: number }) {
+  const { colors } = useAppTheme();
   return (
     <View className="items-center">
-      <Text className="text-lg font-extrabold text-slate-900 dark:text-slate-100">{count}</Text>
-      <Text className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">{label}</Text>
+      <Text className="text-xl font-extrabold" style={{ color: colors.text }}>
+        {count}
+      </Text>
+      <Text className="mt-1 text-xs" style={{ color: colors.textMuted }}>
+        {label}
+      </Text>
     </View>
   );
 }
@@ -912,6 +1033,8 @@ function AccountActionsSection({
   onUpdated: () => void | Promise<void>;
 }) {
   const { colors } = useAppTheme();
+  const { showToast } = useToast();
+  const  confirm  = useConfirm();
   const [name, setName] = useState(account.name);
   const [type, setType] = useState<AccountType>(account.type);
   const [color, setColor] = useState(account.color);
@@ -922,7 +1045,11 @@ function AccountActionsSection({
   async function handleSave() {
     if (isSaving) return;
     if (!name.trim()) {
-      Alert.alert('Nome obrigatório', 'Informe o nome da conta.');
+      showToast({
+        type: 'error',
+        title: 'Nome obrigatório',
+        message: 'Informe o nome da conta.',
+      });
       return;
     }
 
@@ -948,61 +1075,79 @@ function AccountActionsSection({
         includeInTotal,
       });
       await onUpdated();
+      showToast({
+        type: 'success',
+        title: 'Conta atualizada',
+      });
       onClose();
     } catch (error) {
-      Alert.alert(
-        'Não foi possível salvar',
-        error instanceof Error ? error.message : 'Tente novamente.'
-      );
+      showToast({
+        type: 'error',
+        title: 'Não foi possível salvar',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
     } finally {
       setIsSaving(false);
     }
   }
 
-  function confirmArchiveToggle() {
+  async function confirmArchiveToggle() {
     const archive = !account.is_archived;
-    Alert.alert(
-      archive ? 'Arquivar conta?' : 'Desarquivar conta?',
-      archive
+    const accepted = await confirm({
+      title: archive ? 'Arquivar conta?' : 'Desarquivar conta?',
+      message: archive
         ? 'A conta ficará fora da lista principal. Seus lançamentos serão mantidos.'
         : 'A conta voltará para a lista de contas ativas.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: archive ? 'Arquivar' : 'Desarquivar',
-          onPress: async () => {
-            try {
-              await toggleArchiveAccount(account.id, userId, archive);
-              await onUpdated();
-              onClose();
-            } catch (error) {
-              Alert.alert(
-                'Não foi possível atualizar a conta',
-                error instanceof Error ? error.message : 'Tente novamente.'
-              );
-            }
-          },
-        },
-      ]
-    );
+      confirmText: archive ? 'Arquivar' : 'Desarquivar',
+      cancelText: 'Cancelar',
+    });
+    if (!accepted) return;
+
+    try {
+      await toggleArchiveAccount(account.id, userId, archive);
+      await onUpdated();
+      showToast({
+        type: 'success',
+        title: archive ? 'Conta arquivada' : 'Conta desarquivada',
+      });
+      onClose();
+    } catch (error) {
+      showToast({
+        type: 'error',
+        title: 'Não foi possível atualizar a conta',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
+    }
   }
 
   return (
-    <View className="mb-4 rounded-2xl bg-card-light p-4 dark:bg-card-dark">
-      <Text className="mb-4 text-base font-bold text-slate-900 dark:text-slate-100">
+    <View
+      className="mb-4 rounded-2xl p-4"
+      style={{
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.card,
+      }}
+    >
+      <Text className="mb-4 text-lg font-bold" style={{ color: colors.text }}>
         Editar conta
       </Text>
-      <Text className="mb-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+      <Text className="mb-2 text-sm font-semibold" style={{ color: colors.textMuted }}>
         Nome da conta
       </Text>
       <TextInput
         value={name}
         onChangeText={setName}
         accessibilityLabel="Nome da conta"
-        className="mb-4 h-12 rounded-2xl border border-slate-200 bg-card-light px-4 text-sm text-slate-900 dark:border-slate-700 dark:bg-card-dark dark:text-slate-100"
+        className="mb-4 h-13 rounded-2xl border px-4 text-base"
+        style={{
+          borderColor: colors.border,
+          backgroundColor: colors.background,
+          color: colors.text,
+        }}
       />
 
-      <Text className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+      <Text className="mb-2 text-sm font-semibold" style={{ color: colors.textMuted }}>
         Instituição bancária
       </Text>
       <ScrollView
@@ -1016,16 +1161,15 @@ function AccountActionsSection({
           onPress={() => setBankCode(null)}
           accessibilityRole="button"
           accessibilityState={{ selected: bankCode === null }}
-          className={`h-11 flex-row items-center rounded-full border px-3.5 ${
-            bankCode === null
-              ? 'border-primary bg-primary/10'
-              : 'border-slate-200 dark:border-slate-700'
-          }`}
+          className="h-12 flex-row items-center rounded-full border px-4"
+          style={{
+            borderColor: bankCode === null ? colors.primary : colors.border,
+            backgroundColor: bankCode === null ? colors.primarySoft : colors.background,
+          }}
         >
           <Text
-            className={`text-xs font-semibold ${
-              bankCode === null ? 'text-primary' : 'text-slate-600 dark:text-slate-300'
-            }`}
+            className="text-sm font-semibold"
+            style={{ color: bankCode === null ? colors.primary : colors.text }}
           >
             Conta manual
           </Text>
@@ -1039,15 +1183,16 @@ function AccountActionsSection({
               accessibilityRole="button"
               accessibilityLabel={`Selecionar banco ${bank.name}`}
               accessibilityState={{ selected }}
-              className={`h-11 flex-row items-center gap-2 rounded-full border pl-1.5 pr-3.5 ${
-                selected ? 'border-primary bg-primary/10' : 'border-slate-200 dark:border-slate-700'
-              }`}
+              className="h-12 flex-row items-center gap-2 rounded-full border pl-2 pr-4"
+              style={{
+                borderColor: selected ? colors.primary : colors.border,
+                backgroundColor: selected ? colors.primarySoft : colors.background,
+              }}
             >
               <BankBadge bankPreset={bank.code} fallbackColor={color} size="sm" shape="circle" />
               <Text
-                className={`text-xs font-semibold ${
-                  selected ? 'text-primary' : 'text-slate-600 dark:text-slate-300'
-                }`}
+                className="text-sm font-semibold"
+                style={{ color: selected ? colors.primary : colors.text }}
               >
                 {bank.name}
               </Text>
@@ -1056,7 +1201,7 @@ function AccountActionsSection({
         })}
       </ScrollView>
 
-      <Text className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+      <Text className="mb-2 text-sm font-semibold" style={{ color: colors.textMuted }}>
         Tipo da conta
       </Text>
       <View className="mb-4 flex-row flex-wrap gap-2">
@@ -1066,14 +1211,16 @@ function AccountActionsSection({
             <Pressable
               key={option.value}
               onPress={() => setType(option.value)}
-              className={`rounded-full px-3.5 py-2 ${
-                selected ? 'bg-primary' : 'bg-card-light dark:bg-card-dark'
-              }`}
+              className="min-h-[42px] items-center justify-center rounded-full px-4 py-2"
+              style={{
+                backgroundColor: selected ? colors.primary : colors.background,
+                borderWidth: selected ? 0 : 1,
+                borderColor: colors.border,
+              }}
             >
               <Text
-                className={`text-xs font-semibold ${
-                  selected ? 'text-white' : 'text-slate-600 dark:text-slate-300'
-                }`}
+                className="text-sm font-semibold"
+                style={{ color: selected ? '#FFFFFF' : colors.text }}
               >
                 {option.label}
               </Text>
@@ -1082,31 +1229,39 @@ function AccountActionsSection({
         })}
       </View>
 
-      <Text className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+      <Text className="mb-2 text-sm font-semibold" style={{ color: colors.textMuted }}>
         Cor da conta
       </Text>
-      <View className="mb-4 flex-row flex-wrap gap-3">
-        {ACCOUNT_COLORS.map((item) => (
-          <Pressable
-            key={item}
-            onPress={() => setColor(item)}
-            accessibilityLabel={`Selecionar cor ${item}`}
-            className={`h-9 w-9 items-center justify-center rounded-full ${
-              color === item ? 'border-2 border-slate-900 dark:border-white' : ''
-            }`}
-            style={{ backgroundColor: item }}
-          >
-            {color === item ? <View className="h-2 w-2 rounded-full bg-white" /> : null}
-          </Pressable>
-        ))}
+      <View className="mb-5 flex-row flex-wrap gap-3">
+        {ENTITY_COLOR_PALETTE.map((item) => {
+          const selected = color.toLowerCase() === item.toLowerCase();
+          return (
+            <Pressable
+              key={item}
+              onPress={() => setColor(item)}
+              accessibilityLabel={`Selecionar cor ${item}`}
+              className="h-11 w-11 items-center justify-center rounded-full"
+              style={{
+                backgroundColor: item,
+                borderWidth: selected ? 3 : 0,
+                borderColor: colors.text,
+              }}
+            >
+              {selected ? <View className="h-2.5 w-2.5 rounded-full bg-white" /> : null}
+            </Pressable>
+          );
+        })}
       </View>
 
-      <View className="mb-5 flex-row items-center justify-between rounded-2xl bg-card-light px-4 py-3 dark:bg-card-dark">
+      <View
+        className="mb-5 flex-row items-center justify-between rounded-2xl px-4 py-3.5"
+        style={{ backgroundColor: colors.background }}
+      >
         <View className="flex-1 pr-3">
-          <Text className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          <Text className="text-base font-semibold" style={{ color: colors.text }}>
             Incluir no saldo total
           </Text>
-          <Text className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+          <Text className="mt-0.5 text-sm" style={{ color: colors.textMuted }}>
             Esta conta participa do saldo consolidado
           </Text>
         </View>
@@ -1122,18 +1277,19 @@ function AccountActionsSection({
       <Pressable
         onPress={() => void handleSave()}
         disabled={isSaving}
-        className="mb-5 items-center rounded-2xl bg-primary py-3.5 active:opacity-80"
+        className="mb-4 min-h-[52px] items-center justify-center rounded-2xl bg-primary py-3.5 active:opacity-80"
       >
-        <Text className="text-sm font-bold text-white">
+        <Text className="text-base font-bold text-white">
           {isSaving ? 'Salvando...' : 'Salvar alterações'}
         </Text>
       </Pressable>
 
       <Pressable
-        onPress={confirmArchiveToggle}
-        className="mt-1 items-center rounded-2xl border border-slate-200 py-3.5 active:opacity-70 dark:border-slate-700"
+        onPress={() => void confirmArchiveToggle()}
+        className="mt-1 min-h-[50px] items-center justify-center rounded-2xl border py-3.5 active:opacity-70"
+        style={{ borderColor: colors.border }}
       >
-        <Text className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+        <Text className="text-base font-semibold" style={{ color: colors.text }}>
           {account.is_archived ? 'Desarquivar conta' : 'Arquivar conta'}
         </Text>
       </Pressable>

@@ -5,8 +5,7 @@ import { useAuth } from '@/services/auth/AuthProvider';
 export default function AuthLayout() {
   const { session, loading } = useAuth();
 
-  if (!loading && session) return <Redirect href="/(app)" />;
-
+if (!loading && session) return <Redirect href="/(app)/(tabs)" />;
   return (
     <Stack screenOptions={{ headerShown: false }} />
   );

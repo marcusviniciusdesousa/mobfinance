@@ -23,14 +23,16 @@ import {
   TransactionType,
 } from '@/types/database';
 import {
+  PLANNING_SPENDING_GOAL_ICON,
+  PLANNING_SPENDING_GOAL_NAME,
   createPlanningSpendingGoal,
   isPlanningSpendingGoalRecord,
   parsePlanningSpendingGoalNotes,
-  PLANNING_SPENDING_GOAL_ICON,
-  PLANNING_SPENDING_GOAL_NAME,
-  PlanningSpendingGoalConfig,
   serializePlanningSpendingGoalNotes,
-  SpendingGoalFrequency,
+  type PlanningSpendingGoalConfig,
+  type SpendingGoalDeficitStrategy,
+  type SpendingGoalFrequency,
+  type SpendingGoalSurplusStrategy,
 } from '@/utils/planningSpendingGoal';
 
 // -----------------------------------------------------------------------------
@@ -302,99 +304,90 @@ export const getPlanningSpendingGoal = async (
 ): Promise<PlanningSpendingGoalConfig> => {
   const { data, error } = await supabase
     .from('goals')
-    .select('*')
+    .select('id, target_amount, status, description')
     .eq('user_id', userId)
     .eq('icon', PLANNING_SPENDING_GOAL_ICON)
-    .order('created_at', { ascending: false })
+    .order('created_at', { ascending: true })
     .limit(1)
     .maybeSingle();
 
   throwIfSupabaseError(error, 'getPlanningSpendingGoal');
 
   if (!data) {
-    return createPlanningSpendingGoal(false, 0);
+    return createPlanningSpendingGoal(true, 0, 'weekly', null, 'next_week', 'next_week');
   }
 
   return parsePlanningSpendingGoalNotes(
     data.description,
     Number(data.target_amount ?? 0),
-    data.status === 'active'
+    data.status !== 'paused'
   );
 };
 
-export const updatePlanningSpendingGoal = async (input: {
+export const updatePlanningSpendingGoal = async (params: {
   userId: string;
+  frequency: SpendingGoalFrequency;
+  targetCategoryId: string | null;
+  surplusStrategy?: SpendingGoalSurplusStrategy;
+  deficitStrategy?: SpendingGoalDeficitStrategy;
   enabled?: boolean;
   amount?: number;
-  frequency?: SpendingGoalFrequency;
-  targetCategoryId?: string | null;
 }): Promise<PlanningSpendingGoalConfig> => {
+  const current = await getPlanningSpendingGoal(params.userId);
+  const nextConfig = createPlanningSpendingGoal(
+    params.enabled ?? current.enabled,
+    params.amount ?? current.amount,
+    params.frequency,
+    params.targetCategoryId,
+    params.surplusStrategy ?? current.surplusStrategy,
+    params.deficitStrategy ?? current.deficitStrategy
+  );
+  const serializedNotes = serializePlanningSpendingGoalNotes(nextConfig);
   const timestamp = nowIso();
 
   const { data: existing, error: fetchError } = await supabase
     .from('goals')
-    .select('id, description, target_amount, status')
-    .eq('user_id', input.userId)
+    .select('id')
+    .eq('user_id', params.userId)
     .eq('icon', PLANNING_SPENDING_GOAL_ICON)
-    .order('created_at', { ascending: false })
+    .order('created_at', { ascending: true })
     .limit(1)
     .maybeSingle();
 
-  throwIfSupabaseError(fetchError, 'updatePlanningSpendingGoal.find');
-
-  const current = existing
-    ? parsePlanningSpendingGoalNotes(
-        existing.description,
-        Number(existing.target_amount ?? 0),
-        existing.status === 'active'
-      )
-    : createPlanningSpendingGoal(false, 0);
-
-  const config = createPlanningSpendingGoal(
-    input.enabled ?? current.enabled,
-    input.amount ?? current.amount,
-    input.frequency ?? current.frequency,
-    input.targetCategoryId !== undefined
-      ? input.targetCategoryId
-      : current.targetCategoryId
-  );
-  const serializedNotes = serializePlanningSpendingGoalNotes(config);
+  throwIfSupabaseError(fetchError, 'updatePlanningSpendingGoal.fetch');
 
   if (existing?.id) {
-    const { error } = await supabase
+    const { error: updateError } = await supabase
       .from('goals')
       .update({
-        name: PLANNING_SPENDING_GOAL_NAME,
+        target_amount: nextConfig.amount,
+        status: nextConfig.enabled ? 'active' : 'paused',
         description: serializedNotes,
-        target_amount: config.amount,
-        status: config.enabled ? 'active' : 'paused',
         updated_at: timestamp,
       })
       .eq('id', existing.id)
-      .eq('user_id', input.userId);
+      .eq('user_id', params.userId);
 
-    throwIfSupabaseError(error, 'updatePlanningSpendingGoal.update');
-  } else {
-    const { error } = await supabase.from('goals').insert({
-      id: generateUUID(),
-      user_id: input.userId,
-      account_id: null,
-      name: PLANNING_SPENDING_GOAL_NAME,
-      description: serializedNotes,
-      target_amount: config.amount,
-      current_amount: 0,
-      deadline: null,
-      color: '#5E35B1',
-      icon: PLANNING_SPENDING_GOAL_ICON,
-      status: config.enabled ? 'active' : 'paused',
-      created_at: timestamp,
-      updated_at: timestamp,
-    });
-
-    throwIfSupabaseError(error, 'updatePlanningSpendingGoal.insert');
+    throwIfSupabaseError(updateError, 'updatePlanningSpendingGoal.update');
+    return nextConfig;
   }
 
-  return config;
+  const { error: insertError } = await supabase.from('goals').insert({
+    id: generateUUID(),
+    user_id: params.userId,
+    name: PLANNING_SPENDING_GOAL_NAME,
+    description: serializedNotes,
+    target_amount: nextConfig.amount,
+    current_amount: 0,
+    icon: PLANNING_SPENDING_GOAL_ICON,
+    color: '#5E35B1',
+    status: nextConfig.enabled ? 'active' : 'paused',
+    created_at: timestamp,
+    updated_at: timestamp,
+  });
+
+  throwIfSupabaseError(insertError, 'updatePlanningSpendingGoal.insert');
+  return nextConfig;
 };
 
 // -----------------------------------------------------------------------------
@@ -546,6 +539,132 @@ export const toggleArchiveAccount = async (
     .eq('user_id', userId);
 
   throwIfSupabaseError(error, 'toggleArchiveAccount');
+};
+export const DEFAULT_USER_CATEGORIES: ReadonlyArray<{
+  name: string;
+  type: 'income' | 'expense';
+  color: string;
+  icon: string;
+}> = [
+  // Despesas
+  { name: 'Alimentação', type: 'expense', color: '#F97316', icon: 'Utensils' },
+  { name: 'Supermercado', type: 'expense', color: '#EA580C', icon: 'ShoppingCart' },
+  { name: 'Moradia', type: 'expense', color: '#3B82F6', icon: 'Home' },
+  { name: 'Contas e Serviços', type: 'expense', color: '#EAB308', icon: 'Zap' },
+  { name: 'Transporte', type: 'expense', color: '#0EA5E9', icon: 'Car' },
+  { name: 'Saúde', type: 'expense', color: '#EF4444', icon: 'HeartPulse' },
+  { name: 'Educação', type: 'expense', color: '#8B5CF6', icon: 'GraduationCap' },
+  { name: 'Lazer', type: 'expense', color: '#EC4899', icon: 'Gamepad2' },
+  { name: 'Compras', type: 'expense', color: '#14B8A6', icon: 'ShoppingBag' },
+  { name: 'Assinaturas', type: 'expense', color: '#6366F1', icon: 'Smartphone' },
+  { name: 'Outros', type: 'expense', color: '#64748B', icon: 'Tag' },
+  // Receitas
+  { name: 'Salário', type: 'income', color: '#10B981', icon: 'Briefcase' },
+  { name: 'Freelance / Extra', type: 'income', color: '#059669', icon: 'Coins' },
+  { name: 'Investimentos', type: 'income', color: '#0D9488', icon: 'TrendingUp' },
+  { name: 'Presentes / Outros', type: 'income', color: '#22C55E', icon: 'Gift' },
+];
+
+const defaultCategoriesInFlight = new Map<string, Promise<void>>();
+
+export const ensureDefaultCategories = async (userId: string): Promise<void> => {
+  if (!userId) return;
+
+  const existingPromise = defaultCategoriesInFlight.get(userId);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const task = (async () => {
+    const existing = await getAllCategoriesByUser(userId);
+    if (existing.length > 0) return;
+
+    const timestamp = nowIso();
+    const rows = DEFAULT_USER_CATEGORIES.map((item) => ({
+      id: generateUUID(),
+      user_id: userId,
+      name: item.name,
+      type: item.type,
+      color: item.color,
+      icon: item.icon,
+      parent_id: null,
+      is_archived: false,
+      created_at: timestamp,
+      updated_at: timestamp,
+    }));
+
+    const { error } = await supabase.from('categories').insert(rows);
+    throwIfSupabaseError(error, 'ensureDefaultCategories');
+  })().finally(() => {
+    defaultCategoriesInFlight.delete(userId);
+  });
+
+  defaultCategoriesInFlight.set(userId, task);
+  return task;
+};
+
+export const getMostUsedCategoryIdByMonth = async (
+  userId: string,
+  type: 'income' | 'expense',
+  monthKey?: string
+): Promise<string | null> => {
+  const targetMonth = normalizeMonthKey(monthKey ?? localIsoDate().slice(0, 7));
+  const { start, end } = buildMonthBounds(targetMonth);
+
+  const [activeCategories, txRes, ccRes] = await Promise.all([
+    getCategoriesByUser(userId, type),
+    supabase
+      .from('transactions')
+      .select('category_id')
+      .eq('user_id', userId)
+      .eq('type', type)
+      .not('category_id', 'is', null)
+      .gte('transaction_date', start)
+      .lte('transaction_date', end),
+    type === 'expense'
+      ? supabase
+          .from('credit_card_transactions')
+          .select('category_id')
+          .eq('user_id', userId)
+          .not('category_id', 'is', null)
+          .gte('purchase_date', start)
+          .lte('purchase_date', end)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  throwIfSupabaseError(txRes.error, 'getMostUsedCategoryIdByMonth.tx');
+  throwIfSupabaseError(ccRes.error, 'getMostUsedCategoryIdByMonth.cc');
+
+  if (activeCategories.length === 0) return null;
+
+  const activeIds = new Set(activeCategories.map((cat) => cat.id));
+  const counts = new Map<string, number>();
+
+  for (const row of txRes.data ?? []) {
+    const id = row.category_id;
+    if (id && activeIds.has(id)) {
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+  }
+
+  for (const row of ccRes.data ?? []) {
+    const id = row.category_id;
+    if (id && activeIds.has(id)) {
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+  }
+
+  let bestId: string | null = null;
+  let bestCount = 0;
+
+  for (const [id, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestCount = count;
+      bestId = id;
+    }
+  }
+
+  return bestId;
 };
 
 export const clearAccountRecords = async (
@@ -790,8 +909,11 @@ export const getTransactionDetails = async (
     : undefined;
   const cat = tx.category_id ? catMap.get(tx.category_id) : undefined;
 
+  const rawTx = tx as Transaction & { date?: string };
+
   return {
-    ...(tx as Transaction),
+    ...rawTx,
+    transaction_date: rawTx.transaction_date ?? rawTx.date ?? localIsoDate(),
     account_name: acc?.name ?? null,
     account_color: acc?.color ?? null,
     destination_account_name: dest?.name ?? null,
@@ -862,7 +984,10 @@ export const createTransaction = async (input: {
   }
 
   // Insere todas as ocorrências e ajusta os saldos (origem/destino) numa única transação SQL.
-  const payload = rows.map(({ user_id: _ignoredUserId, ...rest }) => rest);
+  const payload = rows.map(({ user_id: _ignoredUserId, ...rest }) => ({
+    ...rest,
+    date: rest.transaction_date,
+  }));
   const { error } = await supabase.rpc('create_transactions_atomic', {
     p_rows: payload,
   });
@@ -951,7 +1076,7 @@ export const getTransactionsByMonth = async (
   const accMap = new Map(accounts.map((a) => [a.id, a]));
   const catMap = new Map(categories.map((c) => [c.id, c]));
 
-  return ((txRes.data ?? []) as Transaction[]).map((tx) => {
+  return ((txRes.data ?? []) as Array<Transaction & { date?: string }>).map((tx) => {
     const acc = accMap.get(tx.account_id);
     const dest = tx.destination_account_id
       ? accMap.get(tx.destination_account_id)
@@ -960,6 +1085,7 @@ export const getTransactionsByMonth = async (
 
     return {
       ...tx,
+      transaction_date: tx.transaction_date ?? tx.date ?? localIsoDate(),
       account_name: acc?.name ?? null,
       account_color: acc?.color ?? null,
       destination_account_name: dest?.name ?? null,
@@ -2189,6 +2315,7 @@ export const upsertBudget = async (input: {
   referenceMonth: string;
   plannedAmount: number;
   alertThreshold?: number;
+  preventDuplicate?: boolean;
 }): Promise<MonthlyBudget> => {
   const referenceMonth = toReferenceMonth(input.referenceMonth);
   const timestamp = nowIso();
@@ -2204,6 +2331,10 @@ export const upsertBudget = async (input: {
   throwIfSupabaseError(fetchError, 'upsertBudget.fetch');
 
   if (existing?.id) {
+    if (input.preventDuplicate) {
+      throw new Error('Esta categoria já possui um orçamento definido para este mês.');
+    }
+
     const { data, error } = await supabase
       .from('monthly_budgets')
       .update({
@@ -2236,6 +2367,10 @@ export const upsertBudget = async (input: {
     .single();
 
   if (error?.code === '23505') {
+    if (input.preventDuplicate) {
+      throw new Error('Esta categoria já possui um orçamento definido para este mês.');
+    }
+
     // Clique duplo/corrida: outro insert venceu (UNIQUE user+categoria+mês). Atualiza o existente.
     const { data: raced, error: racedError } = await supabase
       .from('monthly_budgets')
