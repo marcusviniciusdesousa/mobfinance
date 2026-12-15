@@ -18,9 +18,11 @@ import {
   Pressable,
   ScrollView,
   ScrollViewProps,
+  StyleProp,
   StyleSheet,
   Text,
   View,
+  ViewStyle,
   useWindowDimensions,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
@@ -29,6 +31,7 @@ import Animated, {
   cancelAnimation,
   Easing,
   interpolate,
+  interpolateColor,
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
@@ -131,6 +134,93 @@ function formatCalculatorDisplay(draft: string, isInitialZero: boolean): string 
     .join('');
 }
 
+interface AnimatedCalculatorButtonProps {
+  onPress: () => void;
+  onLongPress?: () => void;
+  disabled?: boolean;
+  accessibilityLabel: string;
+  baseBg: string;
+  pressedBg: string;
+  baseBorder: string;
+  pressedBorder: string;
+  borderWidth?: number;
+  containerStyle?: StyleProp<ViewStyle>;
+  hitSlop?: number;
+  children: React.ReactNode;
+}
+
+function AnimatedCalculatorButton({
+  onPress,
+  onLongPress,
+  disabled = false,
+  accessibilityLabel,
+  baseBg,
+  pressedBg,
+  baseBorder,
+  pressedBorder,
+  borderWidth = 1,
+  containerStyle,
+  hitSlop = 4,
+  children,
+}: AnimatedCalculatorButtonProps) {
+  const pressedProgress = useSharedValue(0);
+
+  const animatedBoxStyle = useAnimatedStyle(
+    () => ({
+      backgroundColor: interpolateColor(
+        pressedProgress.value,
+        [0, 1],
+        [baseBg, pressedBg]
+      ),
+      borderColor: interpolateColor(
+        pressedProgress.value,
+        [0, 1],
+        [baseBorder, pressedBorder]
+      ),
+      transform: [
+        {
+          scale: interpolate(pressedProgress.value, [0, 1], [1, 0.96]),
+        },
+      ],
+    }),
+    [baseBg, pressedBg, baseBorder, pressedBorder]
+  );
+
+  return (
+    <Pressable
+      onPress={onPress}
+      onLongPress={onLongPress}
+      disabled={disabled}
+      hitSlop={hitSlop}
+      onPressIn={() => {
+        pressedProgress.value = withTiming(1, {
+          duration: 65,
+          easing: Easing.out(Easing.quad),
+        });
+      }}
+      onPressOut={() => {
+        pressedProgress.value = withTiming(0, {
+          duration: 170,
+          easing: Easing.out(Easing.cubic),
+        });
+      }}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      style={[containerStyle, { opacity: disabled ? 0.45 : 1 }]}
+    >
+      <Animated.View
+        style={[
+          styles.animatedButtonFill,
+          { borderWidth },
+          animatedBoxStyle,
+        ]}
+      >
+        {children}
+      </Animated.View>
+    </Pressable>
+  );
+}
+
 type NativeScrollView = React.ElementRef<typeof ScrollView>;
 type NativeView = React.ElementRef<typeof View>;
 
@@ -191,8 +281,8 @@ export function CustomCalculatorKeyboard({
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const panelHeight = Math.min(
-    Math.max(Math.round(windowHeight * 0.58), 460),
-    Math.round(windowHeight * 0.72)
+    Math.max(Math.round(windowHeight * 0.57), 456),
+    Math.round(windowHeight * 0.70)
   );
   const [session, setSession] = useState<CalculatorFieldSession | null>(null);
   const [measuredPanelHeight, setMeasuredPanelHeight] = useState(0);
@@ -201,9 +291,7 @@ export function CustomCalculatorKeyboard({
   const panelProgress = useSharedValue(1);
   const backdropOpacity = useSharedValue(0);
   const isOpen = session !== null;
-  const keyboardHeight = isOpen
-    ? Math.max(measuredPanelHeight, panelHeight)
-    : 0;
+  const keyboardHeight = isOpen ? Math.max(measuredPanelHeight, panelHeight) : 0;
 
   const activeAccent = session?.accentColor || accentColor || colors.primary;
 
@@ -283,7 +371,13 @@ export function CustomCalculatorKeyboard({
 
   const panelAnimatedStyle = useAnimatedStyle(() => ({
     transform: [
-      { translateY: interpolate(panelProgress.value, [0, 1], [0, panelHeightRef.current + 40]) },
+      {
+        translateY: interpolate(
+          panelProgress.value,
+          [0, 1],
+          [0, panelHeightRef.current + 40]
+        ),
+      },
     ],
   }));
   const backdropAnimatedStyle = useAnimatedStyle(() => ({
@@ -404,11 +498,35 @@ export function CustomCalculatorKeyboard({
     closeKeyboard();
   }
 
-  const isDraftInvalid = Boolean(session && evaluateAmountExpression(session.draft) === null);
+  const isDraftInvalid = Boolean(
+    session && evaluateAmountExpression(session.draft) === null
+  );
   const formattedDisplay = formatCalculatorDisplay(
     session?.draft ?? '0',
     Boolean(session?.replaceNextDigit && session?.draft === '0')
   );
+
+  // Paleta das teclas (quadrados arredondados com feedback visual)
+  const digitBaseBg = isDark
+    ? 'rgba(255, 255, 255, 0.045)'
+    : 'rgba(15, 23, 42, 0.035)';
+  const digitPressedBg = withAlpha(activeAccent, isDark ? 0.24 : 0.16);
+  const digitBaseBorder = isDark
+    ? 'rgba(255, 255, 255, 0.08)'
+    : 'rgba(15, 23, 42, 0.08)';
+  const digitPressedBorder = withAlpha(activeAccent, isDark ? 0.55 : 0.45);
+
+  // Operações (+, -, ×, ÷): preenchimento e borda fracos baseados no tipo de lançamento
+  const operatorBaseBg = withAlpha(activeAccent, isDark ? 0.14 : 0.10);
+  const operatorPressedBg = withAlpha(activeAccent, isDark ? 0.34 : 0.24);
+  const operatorBaseBorder = withAlpha(activeAccent, isDark ? 0.32 : 0.26);
+  const operatorPressedBorder = withAlpha(activeAccent, isDark ? 0.72 : 0.60);
+
+  // Igual (=): preenchimento e borda um pouco mais fortes que as operações
+  const equalsBaseBg = withAlpha(activeAccent, isDark ? 0.34 : 0.26);
+  const equalsPressedBg = withAlpha(activeAccent, isDark ? 0.56 : 0.44);
+  const equalsBaseBorder = withAlpha(activeAccent, isDark ? 0.68 : 0.58);
+  const equalsPressedBorder = activeAccent;
 
   return (
     <CalculatorKeyboardContext.Provider value={contextValue}>
@@ -458,7 +576,7 @@ export function CustomCalculatorKeyboard({
                   panelAnimatedStyle,
                 ]}
               >
-                {/* Visor superior estilo Mobills */}
+                {/* Visor superior */}
                 <View
                   style={[
                     styles.displaySection,
@@ -486,27 +604,31 @@ export function CustomCalculatorKeyboard({
                       {formattedDisplay}
                     </Text>
 
-                    <Pressable
+                    <AnimatedCalculatorButton
                       onPress={() => updateDraft('⌫')}
                       onLongPress={() => updateDraft('C')}
-                      accessibilityRole="button"
                       accessibilityLabel="Apagar último dígito. Segure para limpar."
-                      style={({ pressed }) => [
-                        styles.backspaceButton,
-                        {
-                          backgroundColor: isDark
-                            ? 'rgba(255, 255, 255, 0.10)'
-                            : 'rgba(15, 23, 42, 0.07)',
-                          opacity: pressed ? 0.65 : 1,
-                        },
-                      ]}
+                      baseBg={
+                        isDark
+                          ? 'rgba(255, 255, 255, 0.08)'
+                          : 'rgba(15, 23, 42, 0.06)'
+                      }
+                      pressedBg={withAlpha(activeAccent, isDark ? 0.28 : 0.18)}
+                      baseBorder={
+                        isDark
+                          ? 'rgba(255, 255, 255, 0.14)'
+                          : 'rgba(15, 23, 42, 0.12)'
+                      }
+                      pressedBorder={withAlpha(activeAccent, 0.6)}
+                      hitSlop={10}
+                      containerStyle={styles.backspaceButton}
                     >
-                      <Delete size={21} color={colors.text} />
-                    </Pressable>
+                      <Delete size={23} color={colors.text} />
+                    </AnimatedCalculatorButton>
                   </View>
                 </View>
 
-                {/* Grade 4x4 da calculadora */}
+                {/* Grade 4x4 com quadrados arredondados em todas as teclas */}
                 <View style={styles.keypadGrid}>
                   {CALCULATOR_ROWS.map((row, rowIndex) => (
                     <View
@@ -517,11 +639,33 @@ export function CustomCalculatorKeyboard({
                         const isOperator = ['÷', '×', '-', '+'].includes(key);
                         const isEquals = key === '=';
 
+                        const baseBg = isEquals
+                          ? equalsBaseBg
+                          : isOperator
+                            ? operatorBaseBg
+                            : digitBaseBg;
+                        const pressedBg = isEquals
+                          ? equalsPressedBg
+                          : isOperator
+                            ? operatorPressedBg
+                            : digitPressedBg;
+                        const baseBorder = isEquals
+                          ? equalsBaseBorder
+                          : isOperator
+                            ? operatorBaseBorder
+                            : digitBaseBorder;
+                        const pressedBorder = isEquals
+                          ? equalsPressedBorder
+                          : isOperator
+                            ? operatorPressedBorder
+                            : digitPressedBorder;
+
                         return (
-                          <Pressable
+                          <AnimatedCalculatorButton
                             key={key}
-                            onPress={() => (isEquals ? evaluateEquals() : updateDraft(key))}
-                            accessibilityRole="button"
+                            onPress={() =>
+                              isEquals ? evaluateEquals() : updateDraft(key)
+                            }
                             accessibilityLabel={
                               key === '÷'
                                 ? 'Dividir'
@@ -531,33 +675,13 @@ export function CustomCalculatorKeyboard({
                                     ? 'Calcular resultado'
                                     : key
                             }
-                            style={({ pressed }) => [
-                              styles.keyButton,
-                              isEquals
-                                ? {
-                                    backgroundColor: activeAccent,
-                                    borderWidth: 2,
-                                    borderColor: activeAccent,
-                                    opacity: pressed ? 0.85 : 1,
-                                  }
-                                : isOperator
-                                  ? {
-                                      backgroundColor: withAlpha(
-                                        activeAccent,
-                                        pressed ? (isDark ? 0.28 : 0.2) : isDark ? 0.16 : 0.1
-                                      ),
-                                      borderWidth: 1.5,
-                                      borderColor: withAlpha(
-                                        activeAccent,
-                                        isDark ? 0.48 : 0.38
-                                      ),
-                                    }
-                                  : {
-                                      backgroundColor: pressed
-                                        ? withAlpha(activeAccent, 0.12)
-                                        : 'transparent',
-                                    },
-                            ]}
+                            baseBg={baseBg}
+                            pressedBg={pressedBg}
+                            baseBorder={baseBorder}
+                            pressedBorder={pressedBorder}
+                            borderWidth={isEquals ? 1.5 : 1}
+                            hitSlop={4}
+                            containerStyle={styles.keyCell}
                           >
                             <Text
                               style={[
@@ -568,7 +692,9 @@ export function CustomCalculatorKeyboard({
                                     : styles.digitKeyText,
                                 {
                                   color: isEquals
-                                    ? '#FFFFFF'
+                                    ? isDark
+                                      ? '#FFFFFF'
+                                      : activeAccent
                                     : isOperator
                                       ? activeAccent
                                       : colors.text,
@@ -577,51 +703,43 @@ export function CustomCalculatorKeyboard({
                             >
                               {key}
                             </Text>
-                          </Pressable>
+                          </AnimatedCalculatorButton>
                         );
                       })}
                     </View>
                   ))}
                 </View>
 
-                {/* Rodapé: CANCELAR e CONCLUÍDO */}
+                {/* Rodapé: CANCELAR na metade esquerda e CONCLUÍDO na metade direita */}
                 <View style={styles.footerRow}>
-                  <Pressable
+                  <AnimatedCalculatorButton
                     onPress={closeKeyboard}
-                    accessibilityRole="button"
                     accessibilityLabel="Cancelar"
-                    style={({ pressed }) => [
-                      styles.footerButton,
-                      {
-                        borderWidth: 1.5,
-                        borderColor: activeAccent,
-                        backgroundColor: withAlpha(activeAccent, isDark ? 0.1 : 0.05),
-                        opacity: pressed ? 0.75 : 1,
-                      },
-                    ]}
+                    baseBg={withAlpha(activeAccent, isDark ? 0.10 : 0.06)}
+                    pressedBg={withAlpha(activeAccent, isDark ? 0.24 : 0.16)}
+                    baseBorder={withAlpha(activeAccent, 0.65)}
+                    pressedBorder={activeAccent}
+                    borderWidth={1.5}
+                    containerStyle={styles.footerHalfSlot}
                   >
                     <Text style={[styles.cancelButtonText, { color: activeAccent }]}>
                       CANCELAR
                     </Text>
-                  </Pressable>
+                  </AnimatedCalculatorButton>
 
-                  <Pressable
+                  <AnimatedCalculatorButton
                     onPress={confirmValue}
                     disabled={isDraftInvalid}
-                    accessibilityRole="button"
                     accessibilityLabel="Concluído"
-                    style={({ pressed }) => [
-                      styles.footerButton,
-                      {
-                        backgroundColor: activeAccent,
-                        borderWidth: 1.5,
-                        borderColor: activeAccent,
-                        opacity: isDraftInvalid ? 0.45 : pressed ? 0.85 : 1,
-                      },
-                    ]}
+                    baseBg={activeAccent}
+                    pressedBg={withAlpha(activeAccent, 0.78)}
+                    baseBorder={activeAccent}
+                    pressedBorder={activeAccent}
+                    borderWidth={1.5}
+                    containerStyle={styles.footerHalfSlot}
                   >
                     <Text style={styles.confirmButtonText}>CONCLUÍDO</Text>
-                  </Pressable>
+                  </AnimatedCalculatorButton>
                 </View>
               </Animated.View>
             </View>
@@ -653,8 +771,8 @@ const styles = StyleSheet.create({
   },
   displaySection: {
     width: '100%',
-    paddingHorizontal: 20,
-    paddingBottom: 14,
+    paddingHorizontal: 18,
+    paddingBottom: 12,
     borderBottomWidth: 1,
   },
   displayTopRow: {
@@ -685,40 +803,40 @@ const styles = StyleSheet.create({
     letterSpacing: -0.5,
   },
   backspaceButton: {
-    width: 50,
-    height: 42,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
+    width: 68,
+    height: 48,
   },
   keypadGrid: {
     flex: 1,
     width: '100%',
-    paddingHorizontal: 16,
+    paddingHorizontal: 18,
     paddingTop: 12,
     paddingBottom: 6,
     justifyContent: 'space-between',
-    gap: 10,
+    gap: 8,
   },
   keypadRow: {
     flex: 1,
     width: '100%',
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
+    alignItems: 'stretch',
+    gap: 8,
   },
-  keyButton: {
+  keyCell: {
     flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
+  },
+  animatedButtonFill: {
+    flex: 1,
+    width: '100%',
     height: '100%',
-    maxHeight: 62,
-    minHeight: 46,
-    borderRadius: 999,
+    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
   },
   digitKeyText: {
-    fontSize: 28,
+    fontSize: 27,
     fontWeight: '600',
     textAlign: 'center',
   },
@@ -735,18 +853,17 @@ const styles = StyleSheet.create({
   footerRow: {
     width: '100%',
     marginTop: 8,
-    paddingHorizontal: 20,
+    paddingHorizontal: 18,
     paddingTop: 6,
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 14,
+    alignItems: 'stretch',
+    gap: 12,
   },
-  footerButton: {
+  footerHalfSlot: {
     flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
     height: 52,
-    borderRadius: 999,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   cancelButtonText: {
     fontSize: 14,
@@ -772,6 +889,7 @@ interface CalculatorAmountFieldProps {
   valueClassName?: string;
   cursorColor?: string;
   accentColor?: string;
+  transactionType?: TransactionAccentType | string;
   autoOpen?: boolean;
 }
 
@@ -786,6 +904,7 @@ export function CalculatorAmountField({
   valueClassName = 'text-xl font-extrabold text-slate-900 dark:text-slate-100',
   cursorColor,
   accentColor,
+  transactionType,
   autoOpen = false,
 }: CalculatorAmountFieldProps) {
   const { colors } = useAppTheme();
@@ -800,6 +919,13 @@ export function CalculatorAmountField({
     closeKeyboard,
     updateFieldAccentColor,
   } = useCalculatorKeyboard();
+
+  const resolvedAccentColor =
+    accentColor ??
+    (transactionType
+      ? getTransactionAccentColor(transactionType, colors)
+      : undefined);
+
   const isActive = activeFieldId === fieldId;
   const activeValue = isActive ? evaluateAmountExpression(draft) : null;
   const cursorOpacity = useSharedValue(0);
@@ -818,9 +944,9 @@ export function CalculatorAmountField({
 
   useEffect(() => {
     if (isActive) {
-      updateFieldAccentColor(fieldId, accentColor);
+      updateFieldAccentColor(fieldId, resolvedAccentColor);
     }
-  }, [accentColor, fieldId, isActive, updateFieldAccentColor]);
+  }, [fieldId, isActive, resolvedAccentColor, updateFieldAccentColor]);
 
   useEffect(() => {
     if (!isActive) return undefined;
@@ -836,7 +962,7 @@ export function CalculatorAmountField({
       openKeyboard({
         id: fieldId,
         value,
-        accentColor,
+        accentColor: resolvedAccentColor,
         onConfirm: onChangeValue,
         fieldRef,
         scrollContext,
@@ -847,7 +973,7 @@ export function CalculatorAmountField({
     autoOpen,
     fieldId,
     value,
-    accentColor,
+    resolvedAccentColor,
     onChangeValue,
     fieldRef,
     scrollContext,
@@ -861,7 +987,7 @@ export function CalculatorAmountField({
         openKeyboard({
           id: fieldId,
           value,
-          accentColor,
+          accentColor: resolvedAccentColor,
           onConfirm: onChangeValue,
           fieldRef,
           scrollContext,
@@ -884,7 +1010,10 @@ export function CalculatorAmountField({
           <Animated.View
             className="ml-1 h-6 w-[2px] rounded-full"
             style={[
-              { backgroundColor: cursorColor ?? accentColor ?? colors.primary },
+              {
+                backgroundColor:
+                  cursorColor ?? resolvedAccentColor ?? colors.primary,
+              },
               cursorStyle,
             ]}
           />

@@ -36,17 +36,15 @@ import {
   Target,
   Trash2,
 } from 'lucide-react-native';
-import { supabase } from '@/services/supabase';
 import {
   copyBudgetMonth,
   copyPreviousMonthBudgets,
   createCategory,
   deleteBudget,
   deleteBudgetMonth,
-  fetchAllPaginated,
   getBudgetMonthsByUser,
   getCategoriesByUser,
-  getCreditCardTransactionsByMonth,
+  getCreditCardTransactionsForPlanningMonth,
   getMonthlyBudgetTotal,
   getMonthlyBudgetsWithProgress,
   getPlanningSpendingGoal,
@@ -62,6 +60,7 @@ import {
   CalculatorScrollView,
   CustomCalculatorKeyboard,
 } from '@/components/common/CustomCalculatorKeyboard';
+import { useTabBarScroll } from '@/contexts/TabBarVisibilityContext';
 import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
@@ -73,6 +72,7 @@ import type {
 import { getCategoryIcon } from '@/constants/categoryIcons';
 import {
   buildBudgetProgress,
+  getEffectiveInstallmentAmount,
   type BudgetCategoryProgress,
   type MonthlyBudgetsWithProgress,
 } from '@/utils/budgetProgress';
@@ -160,6 +160,14 @@ export default function PlanningScreen() {
   const router = useRouter();
   const { showToast } = useToast();
   const confirm = useConfirm();
+  const {
+  onScroll: handleTabBarScroll,
+  onScrollBeginDrag: handleTabBarScrollBeginDrag,
+  onScrollEndDrag: handleTabBarScrollEndDrag,
+  onMomentumScrollEnd: handleTabBarMomentumScrollEnd,
+  scrollEventThrottle: tabBarScrollEventThrottle,
+  showTabBar,
+} = useTabBarScroll();
 
   const [selectedDate, setSelectedDate] = useState(() => {
     const now = new Date();
@@ -206,48 +214,6 @@ export default function PlanningScreen() {
         const profile = await getProfile(userId);
         const mode: BudgetCreditCardMode =
           profile?.planning_cc_mode === 'purchase_date' ? 'purchase_date' : 'invoice_date';
-        const referenceMonth = `${yearMonth}-01`;
-
-        const fetchCardTransactionsForMode = async (): Promise<
-          EnrichedCreditCardTransaction[]
-        > => {
-          if (mode === 'purchase_date') {
-            return getCreditCardTransactionsByMonth(userId, yearMonth);
-          }
-          const rows = await fetchAllPaginated<{
-            id: string;
-            user_id: string;
-            credit_card_id: string;
-            invoice_id: string;
-            category_id: string | null;
-            amount: number;
-            description: string;
-            notes: string | null;
-            purchase_date: string;
-            is_fixed: boolean;
-            installment_group_id: string | null;
-            installment_number: number;
-            installment_total: number;
-            created_at: string;
-            updated_at: string;
-          }>(
-            (from, to) =>
-              supabase
-                .from('credit_card_transactions')
-                .select(
-                  'id, user_id, credit_card_id, invoice_id, category_id, amount, description, notes, purchase_date, is_fixed, installment_group_id, installment_number, installment_total, created_at, updated_at, credit_card_invoices!inner(reference_month)'
-                )
-                .eq('user_id', userId)
-                .eq('credit_card_invoices.reference_month', referenceMonth)
-                .order('id', { ascending: true })
-                .range(from, to),
-            'loadPlanning.invoiceCardTransactions'
-          );
-          return rows.map((row) => ({
-            ...row,
-            invoice_reference_month: referenceMonth,
-          }));
-        };
 
         const [
           expenseCategories,
@@ -264,7 +230,7 @@ export default function PlanningScreen() {
           getMonthlyBudgetsWithProgress(userId, yearMonth, mode),
           getPlanningSpendingGoal(userId),
           getTransactionsByMonth(userId, yearMonth),
-          fetchCardTransactionsForMode(),
+          getCreditCardTransactionsForPlanningMonth(userId, yearMonth, mode),
         ]);
 
         if (seq !== loadSeqRef.current) return;
@@ -344,6 +310,7 @@ export default function PlanningScreen() {
         )
       : 0;
   const hasPlanning = progress.budgets.length > 0 || monthlyTotal !== null;
+  useEffect(() => { if (!hasPlanning) showTabBar(); }, [hasPlanning, showTabBar]);
   const selectedGoalCategory = spendingGoal?.target_category_id
     ? categories.find((category) => category.id === spendingGoal.target_category_id) ?? null
     : null;
@@ -383,7 +350,7 @@ export default function PlanningScreen() {
         continue;
       }
       const day = transaction.transaction_date.slice(8, 10);
-      map[day] = (map[day] ?? 0) + Math.abs(transaction.amount);
+      map[day] = (map[day] ?? 0) + Math.abs(getEffectiveInstallmentAmount(transaction));
     }
     for (const item of monthlyCardTransactions) {
       if (
@@ -392,28 +359,16 @@ export default function PlanningScreen() {
       ) {
         continue;
       }
-      if (ccMode === 'invoice_date') {
-        if (
-          item.invoice_reference_month &&
-          item.invoice_reference_month.slice(0, 7) !== yearMonth
-        ) {
-          continue;
-        }
-      } else if (item.purchase_date.slice(0, 7) !== yearMonth) {
-        continue;
-      }
       const rawDay = Number(item.purchase_date.slice(8, 10)) || 1;
       const day = String(Math.min(Math.max(rawDay, 1), daysInSelectedMonth)).padStart(2, '0');
-      map[day] = (map[day] ?? 0) + Number(item.amount ?? 0);
+      map[day] = (map[day] ?? 0) + getEffectiveInstallmentAmount(item);
     }
     return map;
   }, [
-    ccMode,
     daysInSelectedMonth,
     monthlyCardTransactions,
     monthlyTransactions,
     spendingGoal?.target_category_id,
-    yearMonth,
   ]);
   const calendarWeeks = useMemo(
     () =>
@@ -844,6 +799,11 @@ export default function PlanningScreen() {
               className="flex-1"
               contentContainerStyle={{ padding: 18, paddingBottom: 116 }}
               showsVerticalScrollIndicator={false}
+              onScroll={handleTabBarScroll}
+              onScrollBeginDrag={handleTabBarScrollBeginDrag}
+              onScrollEndDrag={handleTabBarScrollEndDrag}
+              onMomentumScrollEnd={handleTabBarMomentumScrollEnd}
+              scrollEventThrottle={tabBarScrollEventThrottle}
             >
               <>
                 <View

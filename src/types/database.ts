@@ -98,6 +98,8 @@ export interface Profile {
   app_lock_updated_at?: string | null;
   home_cards_config?: HomeCardConfigItem[] | null;
   planning_cc_mode?: PlanningCreditCardMode | null;
+  default_account_id?: string | null;
+  default_credit_card_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -114,6 +116,7 @@ export interface Account {
   color: string;
   icon: string;
   include_in_total: boolean;
+  is_default?: boolean;
   is_archived: boolean;
   created_at: string;
   updated_at: string;
@@ -151,6 +154,7 @@ export interface CreditCard {
   closing_day: number;
   due_day: number;
   color: string;
+  is_default?: boolean;
   is_archived: boolean;
   created_at: string;
   updated_at: string;

@@ -1,6 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { BackHandler, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import {
+  BackHandler,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+} from 'react-native';
 import { Tabs, useRouter } from 'expo-router';
+import { BottomTabBar, type BottomTabBarProps } from '@react-navigation/bottom-tabs';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import Animated, {
@@ -9,6 +18,7 @@ import Animated, {
   FadeInDown,
   FadeOut,
   FadeOutDown,
+  interpolate,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
@@ -26,6 +36,10 @@ import {
 } from 'lucide-react-native';
 import { useConfirm, useToast } from '@/components/common/FeedbackProvider';
 import { useTransactionModal } from '@/components/transactions/TransactionModalProvider';
+import {
+  TabBarVisibilityProvider,
+  useTabBarVisibility,
+} from '@/contexts/TabBarVisibilityContext';
 import { getCreditCardsByUser } from '@/services/supabaseRepository';
 import { useAuth } from '@/services/auth/AuthProvider';
 import { useAppTheme } from '@/theme/ThemeProvider';
@@ -41,12 +55,46 @@ const QUICK_ACTION_COLORS = {
 const QUICK_MENU_BACKDROP = 'rgba(0, 0, 0, 0.75)';
 const QUICK_ACTION_WIDTH = 104;
 
-export default function AppGroupLayout() {
+function AnimatedTabBar({
+  props,
+  tabBarHeight,
+  quickMenuVisible,
+}: {
+  props: BottomTabBarProps;
+  tabBarHeight: number;
+  quickMenuVisible: boolean;
+}) {
+  const { visibility, isHidden } = useTabBarVisibility();
+
+  // Inclui +48px para ocultar completamente o botão "+" (-mt-8) e sua sombra
+  const hiddenOffset = tabBarHeight + 48;
+
+  const animatedContainerStyle = useAnimatedStyle(() => ({
+    transform: [
+      {
+        translateY: interpolate(visibility.value, [0, 1], [hiddenOffset, 0]),
+      },
+    ],
+    opacity: interpolate(visibility.value, [0, 0.3, 1], [0, 0.85, 1]),
+  }));
+
+  return (
+    <Animated.View
+      pointerEvents={isHidden && !quickMenuVisible ? 'none' : 'auto'}
+      style={[styles.tabBarWrapper, animatedContainerStyle]}
+    >
+      <BottomTabBar {...props} />
+    </Animated.View>
+  );
+}
+
+function AppTabsContent() {
   const { colors } = useAppTheme();
   const { user } = useAuth();
   const { showToast } = useToast();
   const confirm = useConfirm();
   const { openTransactionModal: openSharedTransactionModal } = useTransactionModal();
+  const { setForceVisible } = useTabBarVisibility();
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width: screenWidth } = useWindowDimensions();
@@ -56,12 +104,16 @@ export default function AppGroupLayout() {
 
   const tabBarBottomPadding = Math.max(insets.bottom, 8);
   const tabBarHeight = 66 + tabBarBottomPadding;
+
   const closeIconStyle = useAnimatedStyle(() => ({
     transform: [{ rotate: `${closeIconRotation.value}deg` }],
   }));
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/immutability
+    setForceVisible(quickMenuVisible);
+  }, [quickMenuVisible, setForceVisible]);
+
+  useEffect(() => {
     closeIconRotation.value = withTiming(quickMenuVisible ? 135 : 0, {
       duration: 260,
       easing: Easing.out(Easing.cubic),
@@ -144,6 +196,13 @@ export default function AppGroupLayout() {
   return (
     <View className="flex-1">
       <Tabs
+        tabBar={(props) => (
+          <AnimatedTabBar
+            props={props}
+            tabBarHeight={tabBarHeight}
+            quickMenuVisible={quickMenuVisible}
+          />
+        )}
         screenOptions={{
           headerShown: false,
           tabBarActiveTintColor: colors.primary,
@@ -291,6 +350,14 @@ export default function AppGroupLayout() {
   );
 }
 
+export default function AppGroupLayout() {
+  return (
+    <TabBarVisibilityProvider>
+      <AppTabsContent />
+    </TabBarVisibilityProvider>
+  );
+}
+
 function QuickAction({
   label,
   color,
@@ -338,3 +405,14 @@ function QuickAction({
     </Animated.View>
   );
 }
+
+const styles = StyleSheet.create({
+  tabBarWrapper: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 20,
+    elevation: 8,
+  },
+});

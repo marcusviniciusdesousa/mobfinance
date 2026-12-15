@@ -32,6 +32,7 @@ import {
 import { useToast } from '@/components/common/FeedbackProvider';
 import { getCategoryIcon } from '@/constants/categoryIcons';
 import { supabase } from '@/services/supabase';
+import { useTabBarScroll } from '@/contexts/TabBarVisibilityContext';
 import {
   getAccountsByUser,
   getCategoriesByUser,
@@ -187,6 +188,13 @@ export default function TransactionsScreen() {
   const router = useRouter();
   const { showToast } = useToast();
   const { openTransactionModal } = useTransactionModal();
+  const {
+  onScroll: handleTabBarScroll,
+  onScrollBeginDrag: handleTabBarScrollBeginDrag,
+  onScrollEndDrag: handleTabBarScrollEndDrag,
+  onMomentumScrollEnd: handleTabBarMomentumScrollEnd,
+  scrollEventThrottle: tabBarScrollEventThrottle,
+} = useTabBarScroll();
   const params = useLocalSearchParams<{
     openNewType?: string | string[];
     type?: string | string[];
@@ -532,6 +540,11 @@ export default function TransactionsScreen() {
         contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 8, paddingBottom: 120 }}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
+        onScroll={handleTabBarScroll}
+        onScrollBeginDrag={handleTabBarScrollBeginDrag}
+        onScrollEndDrag={handleTabBarScrollEndDrag}
+        onMomentumScrollEnd={handleTabBarMomentumScrollEnd}
+        scrollEventThrottle={tabBarScrollEventThrottle}
         refreshControl={
           <RefreshControl
             refreshing={isRefreshing}

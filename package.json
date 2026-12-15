@@ -29,6 +29,7 @@
     "expo-router": "~6.0.23",
     "expo-secure-store": "~15.0.8",
     "expo-sharing": "~14.0.8",
+    "expo-splash-screen": "~31.0.13",
     "expo-status-bar": "~3.0.9",
     "lucide-react-native": "^0.544.0",
     "nativewind": "^4.1.23",
@@ -45,6 +46,7 @@
   },
   "devDependencies": {
     "@types/react": "~19.1.10",
+    "sharp": "^0.35.6",
     "typescript": "~5.9.2"
   },
   "private": true

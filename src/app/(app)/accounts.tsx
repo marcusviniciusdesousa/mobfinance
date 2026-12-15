@@ -30,6 +30,7 @@ import {
   CreditCard as CreditCardIcon,
   Plus,
   RotateCcw,
+  Star,
   Wallet,
 } from 'lucide-react-native';
 import { BankBadge } from '@/components/accounts/BankBadge';
@@ -43,7 +44,9 @@ import {
   getAccountTransactionCounts,
   getAllAccountsByUser,
   getCreditCardHomeSummaryByUser,
+  getDefaultPaymentPreferences,
   getTransactionsByMonth,
+  setDefaultAccountId,
   toggleArchiveAccount,
   updateAccount,
   type CreditCardHomeSummaryItem,
@@ -72,7 +75,6 @@ const ACCOUNT_TYPE_OPTIONS: { label: string; value: AccountType }[] = [
   { label: 'Outra', value: 'other' },
 ];
 
-// Lista de bancos derivada do catálogo `@/constants/banks` (assume Record<código, preset com `name`>).
 const BANK_OPTIONS: { code: string; name: string }[] = Object.entries(BRAZILIAN_BANKS).map(
   ([code, preset]) => ({ code, name: (preset as { name: string }).name })
 );
@@ -100,6 +102,7 @@ export default function AccountsScreen() {
   const insets = useSafeAreaInsets();
   const { showToast } = useToast();
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [defaultAccountId, setDefaultAccountIdState] = useState<string | null>(null);
   const [monthTransactions, setMonthTransactions] = useState<Transaction[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -114,6 +117,7 @@ export default function AccountsScreen() {
     async (mode: LoadMode = 'initial') => {
       if (!userId) {
         setAccounts([]);
+        setDefaultAccountIdState(null);
         setMonthTransactions([]);
         setIsLoading(false);
         setRefreshing(false);
@@ -124,12 +128,14 @@ export default function AccountsScreen() {
       if (mode === 'initial') setIsLoading(true);
       if (mode === 'refresh') setRefreshing(true);
       try {
-        const [allAccounts, transactions] = await Promise.all([
+        const [allAccounts, transactions, prefs] = await Promise.all([
           getAllAccountsByUser(userId),
           getTransactionsByMonth(userId, getLocalMonthKey()),
+          getDefaultPaymentPreferences(userId),
         ]);
         setAccounts(allAccounts);
         setMonthTransactions(transactions);
+        setDefaultAccountIdState(prefs.defaultAccountId);
         hasLoadedRef.current = true;
       } catch (error) {
         setAccounts([]);
@@ -157,6 +163,16 @@ export default function AccountsScreen() {
   useOnDataChangedWhenFocused(() => {
     void loadAccounts('silent');
   });
+
+  const handleToggleDefaultAccount = useCallback(
+    async (accountId: string, makeDefault: boolean) => {
+      if (!userId) return;
+      const nextId = makeDefault ? accountId : null;
+      const updated = await setDefaultAccountId(userId, nextId);
+      setDefaultAccountIdState(updated.defaultAccountId);
+    },
+    [userId]
+  );
 
   const activeAccounts = useMemo(
     () => accounts.filter((account) => !account.is_archived),
@@ -200,7 +216,6 @@ export default function AccountsScreen() {
     return consolidatedBalance + pendingImpact;
   }, [activeAccounts, consolidatedBalance, monthTransactions]);
 
-  // A conta selecionada é sempre resolvida a partir da lista atual (evita snapshot defasado).
   const selectedAccount = selectedAccountId
     ? accounts.find((account) => account.id === selectedAccountId) ?? null
     : null;
@@ -233,7 +248,6 @@ export default function AccountsScreen() {
       style={{ backgroundColor: colors.background }}
       edges={[]}
     >
-      {/* Cabeçalho integrado ao fundo neutro (estilo Mobills) */}
       <View
         className="flex-row items-center justify-between px-5 pb-4"
         style={{
@@ -383,7 +397,11 @@ export default function AccountsScreen() {
             </Text>
           </Pressable>
         ) : (
-          <AccountList accounts={activeAccounts} onSelect={handleSelectAccount} />
+          <AccountList
+            accounts={activeAccounts}
+            defaultAccountId={defaultAccountId}
+            onSelect={handleSelectAccount}
+          />
         )}
 
         {archivedAccounts.length > 0 ? (
@@ -408,7 +426,11 @@ export default function AccountsScreen() {
               )}
             </Pressable>
             {archivedExpanded ? (
-              <AccountList accounts={archivedAccounts} onSelect={handleSelectAccount} />
+              <AccountList
+                accounts={archivedAccounts}
+                defaultAccountId={null}
+                onSelect={handleSelectAccount}
+              />
             ) : null}
           </View>
         ) : null}
@@ -426,6 +448,10 @@ export default function AccountsScreen() {
             <AccountDetailsModal
               account={accountToShow}
               userId={userId}
+              isDefault={!accountToShow.is_archived && accountToShow.id === defaultAccountId}
+              onToggleDefault={(makeDefault) =>
+                handleToggleDefaultAccount(accountToShow.id, makeDefault)
+              }
               onClose={closeAccountDetails}
               onUpdated={() => loadAccounts('silent')}
             />
@@ -438,9 +464,11 @@ export default function AccountsScreen() {
 
 function AccountList({
   accounts,
+  defaultAccountId,
   onSelect,
 }: {
   accounts: Account[];
+  defaultAccountId: string | null;
   onSelect: (account: Account) => void;
 }) {
   const { colors } = useAppTheme();
@@ -454,74 +482,88 @@ function AccountList({
         backgroundColor: colors.card,
       }}
     >
-      {accounts.map((account, index) => (
-        <Animated.View
-          key={account.id}
-          entering={FadeInDown.delay(Math.min(index, 8) * 40).duration(220)}
-          className="min-h-[76px] flex-row items-center px-4 py-4"
-          style={
-            index < accounts.length - 1
-              ? { borderBottomWidth: 1, borderBottomColor: colors.border }
-              : undefined
-          }
-        >
-          <Pressable
-            onPress={() => onSelect(account)}
-            className="flex-1 flex-row items-center active:opacity-70"
-            accessibilityLabel={`Detalhes da conta ${account.name}`}
+      {accounts.map((account, index) => {
+        const isDefault = !account.is_archived && account.id === defaultAccountId;
+        return (
+          <Animated.View
+            key={account.id}
+            entering={FadeInDown.delay(Math.min(index, 8) * 40).duration(220)}
+            className="min-h-[76px] flex-row items-center px-4 py-4"
+            style={
+              index < accounts.length - 1
+                ? { borderBottomWidth: 1, borderBottomColor: colors.border }
+                : undefined
+            }
           >
-            <BankBadge
-              bankPreset={account.bank_code}
-              fallbackColor={account.color}
-              colorOverride={account.color}
-              size="md"
-            />
-            <View className="ml-3.5 flex-1 pr-2">
+            <Pressable
+              onPress={() => onSelect(account)}
+              className="flex-1 flex-row items-center active:opacity-70"
+              accessibilityLabel={`Detalhes da conta ${account.name}`}
+            >
+              <BankBadge
+                bankPreset={account.bank_code}
+                fallbackColor={account.color}
+                colorOverride={account.color}
+                size="md"
+              />
+              <View className="ml-3.5 flex-1 pr-2">
+                <Text
+                  className="text-base font-bold"
+                  style={{ color: colors.text }}
+                  numberOfLines={1}
+                >
+                  {account.name}
+                </Text>
+                <View className="mt-1 flex-row flex-wrap items-center gap-1.5">
+                  <Text className="text-sm" style={{ color: colors.textMuted }}>
+                    {ACCOUNT_TYPE_LABELS[account.type]}
+                  </Text>
+                  {isDefault ? (
+                    <View
+                      className="flex-row items-center gap-1 rounded-full px-2.5 py-0.5"
+                      style={{ backgroundColor: colors.primarySoft }}
+                    >
+                      <Star size={11} color={colors.primary} fill={colors.primary} />
+                      <Text className="text-xs font-bold" style={{ color: colors.primary }}>
+                        Padrão
+                      </Text>
+                    </View>
+                  ) : null}
+                  {!account.include_in_total ? (
+                    <View
+                      className="rounded-full px-2.5 py-0.5"
+                      style={{ backgroundColor: colors.background }}
+                    >
+                      <Text className="text-xs font-medium" style={{ color: colors.textMuted }}>
+                        Fora do saldo total
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              </View>
               <Text
-                className="text-base font-bold"
-                style={{ color: colors.text }}
+                className={`text-lg font-extrabold ${
+                  account.current_balance < 0 ? 'text-expense' : ''
+                }`}
+                style={account.current_balance >= 0 ? { color: colors.text } : undefined}
                 numberOfLines={1}
               >
-                {account.name}
+                {formatCurrencyBRL(account.current_balance)}
               </Text>
-              <View className="mt-1 flex-row flex-wrap items-center gap-1.5">
-                <Text className="text-sm" style={{ color: colors.textMuted }}>
-                  {ACCOUNT_TYPE_LABELS[account.type]}
-                </Text>
-                {!account.include_in_total ? (
-                  <View
-                    className="rounded-full px-2.5 py-0.5"
-                    style={{ backgroundColor: colors.background }}
-                  >
-                    <Text className="text-xs font-medium" style={{ color: colors.textMuted }}>
-                      Fora do saldo total
-                    </Text>
-                  </View>
-                ) : null}
-              </View>
-            </View>
-            <Text
-              className={`text-lg font-extrabold ${
-                account.current_balance < 0 ? 'text-expense' : ''
-              }`}
-              style={account.current_balance >= 0 ? { color: colors.text } : undefined}
-              numberOfLines={1}
+            </Pressable>
+            <Pressable
+              onPress={() => onSelect(account)}
+              accessibilityLabel={`Ações da conta ${account.name}`}
+              hitSlop={8}
+              className="ml-2 h-11 w-9 items-center justify-center rounded-full active:opacity-70"
             >
-              {formatCurrencyBRL(account.current_balance)}
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => onSelect(account)}
-            accessibilityLabel={`Ações da conta ${account.name}`}
-            hitSlop={8}
-            className="ml-2 h-11 w-9 items-center justify-center rounded-full active:opacity-70"
-          >
-            <Text className="text-2xl leading-7" style={{ color: colors.textMuted }}>
-              ⋮
-            </Text>
-          </Pressable>
-        </Animated.View>
-      ))}
+              <Text className="text-2xl leading-7" style={{ color: colors.textMuted }}>
+                ⋮
+              </Text>
+            </Pressable>
+          </Animated.View>
+        );
+      })}
     </View>
   );
 }
@@ -529,11 +571,15 @@ function AccountList({
 function AccountDetailsModal({
   account,
   userId,
+  isDefault,
+  onToggleDefault,
   onClose,
   onUpdated,
 }: {
   account: Account;
   userId: string;
+  isDefault: boolean;
+  onToggleDefault: (makeDefault: boolean) => Promise<void>;
   onClose: () => void;
   onUpdated: () => void | Promise<void>;
 }) {
@@ -547,10 +593,10 @@ function AccountDetailsModal({
     error: string | null;
   }>({ total: null, error: null });
   const [isBusy, setIsBusy] = useState(false);
+  const [isTogglingDefault, setIsTogglingDefault] = useState(false);
   const [isAdjusting, setIsAdjusting] = useState(false);
   const [newBalance, setNewBalance] = useState(numberToCurrencyMaskBRL(account.current_balance));
 
-  // Mantém o modal sincronizado quando a conta é recarregada pela tela.
   useEffect(() => {
     setCurrentAccount(account);
   }, [account]);
@@ -589,6 +635,29 @@ function AccountDetailsModal({
       setNewBalance(numberToCurrencyMaskBRL(currentAccount.current_balance));
     }
     setIsAdjusting((current) => !current);
+  }
+
+  async function handleDefaultSwitch(nextValue: boolean) {
+    if (isTogglingDefault) return;
+    setIsTogglingDefault(true);
+    try {
+      await onToggleDefault(nextValue);
+      showToast({
+        type: 'success',
+        title: nextValue ? 'Conta padrão definida' : 'Conta padrão removida',
+        message: nextValue
+          ? 'Ela virá pré-selecionada nos lançamentos de despesa e receita.'
+          : 'Os lançamentos usarão a conta mais utilizada no mês.',
+      });
+    } catch (error) {
+      showToast({
+        type: 'error',
+        title: 'Erro ao definir conta padrão',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
+    } finally {
+      setIsTogglingDefault(false);
+    }
   }
 
   async function handleAdjustBalance() {
@@ -791,6 +860,37 @@ function AccountDetailsModal({
                 </Text>
               </View>
 
+              {!currentAccount.is_archived ? (
+                <View
+                  className="mb-4 flex-row items-center justify-between rounded-2xl px-4 py-3.5"
+                  style={cardSurfaceStyle}
+                >
+                  <View className="flex-1 pr-3">
+                    <View className="flex-row items-center gap-1.5">
+                      <Star
+                        size={16}
+                        color={isDefault ? colors.primary : colors.textMuted}
+                        fill={isDefault ? colors.primary : 'transparent'}
+                      />
+                      <Text className="text-base font-bold" style={{ color: colors.text }}>
+                        Conta padrão principal
+                      </Text>
+                    </View>
+                    <Text className="mt-0.5 text-xs" style={{ color: colors.textMuted }}>
+                      Pré-selecionada ao abrir lançamentos de despesa e receita pelo +
+                    </Text>
+                  </View>
+                  <Switch
+                    value={isDefault}
+                    disabled={isTogglingDefault}
+                    onValueChange={(val) => void handleDefaultSwitch(val)}
+                    trackColor={{ false: colors.border, true: colors.primary }}
+                    thumbColor="#FFFFFF"
+                    accessibilityLabel="Definir como conta padrão"
+                  />
+                </View>
+              ) : null}
+
               <Pressable
                 onPress={toggleAdjusting}
                 className="mb-4 min-h-[52px] items-center justify-center rounded-2xl bg-primary py-4 active:opacity-80"
@@ -899,7 +999,6 @@ function LinkedCardsSection({
     let active = true;
     (async () => {
       try {
-        // Uma única consulta agregada (2 queries) em vez de N chamadas por cartão.
         const summary = await getCreditCardHomeSummaryByUser(userId);
         if (active) {
           setResult({
@@ -1034,7 +1133,7 @@ function AccountActionsSection({
 }) {
   const { colors } = useAppTheme();
   const { showToast } = useToast();
-  const  confirm  = useConfirm();
+  const confirm = useConfirm();
   const [name, setName] = useState(account.name);
   const [type, setType] = useState<AccountType>(account.type);
   const [color, setColor] = useState(account.color);
@@ -1053,7 +1152,6 @@ function AccountActionsSection({
       return;
     }
 
-    // Se o banco mudou, a instituição acompanha o nome do preset; senão mantém o valor atual.
     const bankChanged = bankCode !== account.bank_code;
     const institution = bankChanged
       ? bankCode

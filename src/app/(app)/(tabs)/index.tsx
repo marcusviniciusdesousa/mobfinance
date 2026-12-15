@@ -3,6 +3,7 @@ import { useOnDataChangedWhenFocused } from '@/services/dataRefresh';
 import { Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useTabBarScroll } from '@/contexts/TabBarVisibilityContext';
 import Animated, {
   FadeIn,
   FadeInDown,
@@ -346,6 +347,13 @@ export default function HomeScreen() {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
   });
+  const {
+  onScroll: handleTabBarScroll,
+  onScrollBeginDrag: handleTabBarScrollBeginDrag,
+  onScrollEndDrag: handleTabBarScrollEndDrag,
+  onMomentumScrollEnd: handleTabBarMomentumScrollEnd,
+  scrollEventThrottle: tabBarScrollEventThrottle,
+} = useTabBarScroll();
   const [hideBalances, setHideBalances] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -2045,6 +2053,11 @@ export default function HomeScreen() {
         contentContainerStyle={{ paddingBottom: 124 }}
         showsVerticalScrollIndicator={false}
         contentInsetAdjustmentBehavior="never"
+        onScroll={handleTabBarScroll}
+        onScrollBeginDrag={handleTabBarScrollBeginDrag}
+        onScrollEndDrag={handleTabBarScrollEndDrag}
+        onMomentumScrollEnd={handleTabBarMomentumScrollEnd}
+        scrollEventThrottle={tabBarScrollEventThrottle}
         refreshControl={
           <RefreshControl
             refreshing={isRefreshing}

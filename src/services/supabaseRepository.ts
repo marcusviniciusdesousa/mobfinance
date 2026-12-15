@@ -34,7 +34,10 @@ import {
   type SpendingGoalFrequency,
   type SpendingGoalSurplusStrategy,
 } from '@/utils/planningSpendingGoal';
-
+import {
+  getEffectiveInstallmentAmount,
+  resolveCardTransactionEffectiveMonthKey,
+} from '@/utils/budgetProgress';
 // -----------------------------------------------------------------------------
 // Helpers Utilitários
 // -----------------------------------------------------------------------------
@@ -390,6 +393,125 @@ export const updatePlanningSpendingGoal = async (params: {
   return nextConfig;
 };
 
+
+// -----------------------------------------------------------------------------
+// Preferências de Conta Padrão e Cartão de Crédito Padrão
+// -----------------------------------------------------------------------------
+
+const DEFAULT_PAYMENT_PREFS_ICON = '__default_payment_prefs__';
+const DEFAULT_PAYMENT_PREFS_NAME = '__MobFinance_Default_Payment_Prefs__';
+
+export interface DefaultPaymentPreferences {
+  defaultAccountId: string | null;
+  defaultCreditCardId: string | null;
+}
+
+export const getDefaultPaymentPreferences = async (
+  userId: string
+): Promise<DefaultPaymentPreferences> => {
+  const { data, error } = await supabase
+    .from('goals')
+    .select('description')
+    .eq('user_id', userId)
+    .eq('icon', DEFAULT_PAYMENT_PREFS_ICON)
+    .order('created_at', { ascending: true })
+    .limit(1)
+    .maybeSingle();
+
+  throwIfSupabaseError(error, 'getDefaultPaymentPreferences');
+  if (!data?.description) {
+    return { defaultAccountId: null, defaultCreditCardId: null };
+  }
+
+  try {
+    const parsed = JSON.parse(data.description) as Partial<DefaultPaymentPreferences>;
+    return {
+      defaultAccountId:
+        typeof parsed.defaultAccountId === 'string' && parsed.defaultAccountId.length > 0
+          ? parsed.defaultAccountId
+          : null,
+      defaultCreditCardId:
+        typeof parsed.defaultCreditCardId === 'string' && parsed.defaultCreditCardId.length > 0
+          ? parsed.defaultCreditCardId
+          : null,
+    };
+  } catch {
+    return { defaultAccountId: null, defaultCreditCardId: null };
+  }
+};
+
+const saveDefaultPaymentPreferences = async (
+  userId: string,
+  nextPrefs: DefaultPaymentPreferences
+): Promise<DefaultPaymentPreferences> => {
+  const serialized = JSON.stringify(nextPrefs);
+  const timestamp = nowIso();
+
+  const { data: existing, error: fetchError } = await supabase
+    .from('goals')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('icon', DEFAULT_PAYMENT_PREFS_ICON)
+    .order('created_at', { ascending: true })
+    .limit(1)
+    .maybeSingle();
+
+  throwIfSupabaseError(fetchError, 'saveDefaultPaymentPreferences.fetch');
+
+  if (existing?.id) {
+    const { error: updateError } = await supabase
+      .from('goals')
+      .update({
+        description: serialized,
+        updated_at: timestamp,
+      })
+      .eq('id', existing.id)
+      .eq('user_id', userId);
+
+    throwIfSupabaseError(updateError, 'saveDefaultPaymentPreferences.update');
+    return nextPrefs;
+  }
+
+  const { error: insertError } = await supabase.from('goals').insert({
+    id: generateUUID(),
+    user_id: userId,
+    name: DEFAULT_PAYMENT_PREFS_NAME,
+    description: serialized,
+    target_amount: 0,
+    current_amount: 0,
+    icon: DEFAULT_PAYMENT_PREFS_ICON,
+    color: '#5E35B1',
+    status: 'paused',
+    created_at: timestamp,
+    updated_at: timestamp,
+  });
+
+  throwIfSupabaseError(insertError, 'saveDefaultPaymentPreferences.insert');
+  return nextPrefs;
+};
+
+export const setDefaultAccountId = async (
+  userId: string,
+  accountId: string | null
+): Promise<DefaultPaymentPreferences> => {
+  const current = await getDefaultPaymentPreferences(userId);
+  return saveDefaultPaymentPreferences(userId, {
+    ...current,
+    defaultAccountId: accountId,
+  });
+};
+
+export const setDefaultCreditCardId = async (
+  userId: string,
+  creditCardId: string | null
+): Promise<DefaultPaymentPreferences> => {
+  const current = await getDefaultPaymentPreferences(userId);
+  return saveDefaultPaymentPreferences(userId, {
+    ...current,
+    defaultCreditCardId: creditCardId,
+  });
+};
+
 // -----------------------------------------------------------------------------
 // Contas (accounts)
 // -----------------------------------------------------------------------------
@@ -539,6 +661,10 @@ export const toggleArchiveAccount = async (
     .eq('user_id', userId);
 
   throwIfSupabaseError(error, 'toggleArchiveAccount');
+  const prefs = await getDefaultPaymentPreferences(userId);
+  if (prefs.defaultAccountId === accountId) {
+    await setDefaultAccountId(userId, null);
+  }
 };
 export const DEFAULT_USER_CATEGORIES: ReadonlyArray<{
   name: string;
@@ -667,6 +793,176 @@ export const getMostUsedCategoryIdByMonth = async (
   return bestId;
 };
 
+
+export const getMostUsedAccountIdByMonth = async (
+  userId: string,
+  type: TransactionType,
+  monthKey?: string
+): Promise<string | null> => {
+  const targetMonth = normalizeMonthKey(monthKey ?? localIsoDate().slice(0, 7));
+  const { start, end } = buildMonthBounds(targetMonth);
+
+  const [activeAccounts, txRes] = await Promise.all([
+    getAccountsByUser(userId),
+    supabase
+      .from('transactions')
+      .select('account_id')
+      .eq('user_id', userId)
+      .eq('type', type)
+      .gte('transaction_date', start)
+      .lte('transaction_date', end),
+  ]);
+
+  throwIfSupabaseError(txRes.error, 'getMostUsedAccountIdByMonth');
+  if (activeAccounts.length === 0) return null;
+
+  const activeIds = new Set(activeAccounts.map((acc) => acc.id));
+  const counts = new Map<string, number>();
+
+  for (const row of txRes.data ?? []) {
+    if (row.account_id && activeIds.has(row.account_id)) {
+      counts.set(row.account_id, (counts.get(row.account_id) ?? 0) + 1);
+    }
+  }
+
+  let bestId: string | null = null;
+  let bestCount = 0;
+  for (const [id, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestCount = count;
+      bestId = id;
+    }
+  }
+
+  return bestId;
+};
+
+export const getMostUsedCreditCardIdByMonth = async (
+  userId: string,
+  monthKey?: string
+): Promise<string | null> => {
+  const targetMonth = normalizeMonthKey(monthKey ?? localIsoDate().slice(0, 7));
+  const { start, end } = buildMonthBounds(targetMonth);
+
+  const [activeCards, ccRes] = await Promise.all([
+    getCreditCardsByUser(userId),
+    supabase
+      .from('credit_card_transactions')
+      .select('credit_card_id')
+      .eq('user_id', userId)
+      .gte('purchase_date', start)
+      .lte('purchase_date', end),
+  ]);
+
+  throwIfSupabaseError(ccRes.error, 'getMostUsedCreditCardIdByMonth');
+  if (activeCards.length === 0) return null;
+
+  const activeIds = new Set(activeCards.map((card) => card.id));
+  const counts = new Map<string, number>();
+
+  for (const row of ccRes.data ?? []) {
+    if (row.credit_card_id && activeIds.has(row.credit_card_id)) {
+      counts.set(row.credit_card_id, (counts.get(row.credit_card_id) ?? 0) + 1);
+    }
+  }
+
+  let bestId: string | null = null;
+  let bestCount = 0;
+  for (const [id, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestCount = count;
+      bestId = id;
+    }
+  }
+
+  return bestId;
+};
+
+export interface DescriptionSuggestionItem {
+  description: string;
+  count: number;
+  lastDate: string;
+}
+
+export const getRecentDescriptionsByType = async (
+  userId: string,
+  mode: TransactionType | 'card_expense',
+  limit: number = 300
+): Promise<DescriptionSuggestionItem[]> => {
+  if (mode === 'card_expense') {
+    const { data, error } = await supabase
+      .from('credit_card_transactions')
+      .select('description, purchase_date')
+      .eq('user_id', userId)
+      .order('purchase_date', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    throwIfSupabaseError(error, 'getRecentDescriptionsByType.card');
+
+    const map = new Map<string, DescriptionSuggestionItem>();
+    for (const row of data ?? []) {
+      const clean = String(row.description ?? '').trim();
+      if (!clean) continue;
+      const normalizedKey = clean.toLocaleLowerCase('pt-BR');
+      const existing = map.get(normalizedKey);
+      if (existing) {
+        existing.count += 1;
+        if (row.purchase_date > existing.lastDate) {
+          existing.lastDate = row.purchase_date;
+          existing.description = clean;
+        }
+      } else {
+        map.set(normalizedKey, {
+          description: clean,
+          count: 1,
+          lastDate: row.purchase_date ?? '',
+        });
+      }
+    }
+
+    return Array.from(map.values()).sort(
+      (a, b) => b.count - a.count || b.lastDate.localeCompare(a.lastDate)
+    );
+  }
+
+  const { data, error } = await supabase
+    .from('transactions')
+    .select('description, transaction_date')
+    .eq('user_id', userId)
+    .eq('type', mode)
+    .order('transaction_date', { ascending: false })
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  throwIfSupabaseError(error, 'getRecentDescriptionsByType.tx');
+
+  const map = new Map<string, DescriptionSuggestionItem>();
+  for (const row of data ?? []) {
+    const clean = String(row.description ?? '').trim();
+    if (!clean) continue;
+    const normalizedKey = clean.toLocaleLowerCase('pt-BR');
+    const existing = map.get(normalizedKey);
+    if (existing) {
+      existing.count += 1;
+      if (row.transaction_date > existing.lastDate) {
+        existing.lastDate = row.transaction_date;
+        existing.description = clean;
+      }
+    } else {
+      map.set(normalizedKey, {
+        description: clean,
+        count: 1,
+        lastDate: row.transaction_date ?? '',
+      });
+    }
+  }
+
+  return Array.from(map.values()).sort(
+    (a, b) => b.count - a.count || b.lastDate.localeCompare(a.lastDate)
+  );
+};
+
 export const clearAccountRecords = async (
   accountId: string,
   userId: string
@@ -757,6 +1053,10 @@ export const deleteAccount = async (
     .eq('user_id', userId);
 
   throwIfSupabaseError(delAccError, 'deleteAccount.delete');
+  const prefs = await getDefaultPaymentPreferences(userId);
+  if (prefs.defaultAccountId === accountId) {
+    await setDefaultAccountId(userId, null);
+  }
 };
 
 // -----------------------------------------------------------------------------
@@ -1515,6 +1815,10 @@ export const toggleArchiveCreditCard = async (
     .eq('user_id', userId);
 
   throwIfSupabaseError(error, 'toggleArchiveCreditCard');
+  const prefs = await getDefaultPaymentPreferences(userId);
+  if (prefs.defaultCreditCardId === cardId) {
+    await setDefaultCreditCardId(userId, null);
+  }
 };
 
 export const deleteCreditCard = async (
@@ -1541,6 +1845,10 @@ export const deleteCreditCard = async (
     .eq('id', cardId)
     .eq('user_id', userId);
   throwIfSupabaseError(cardErr, 'deleteCreditCard.deleteCard');
+  const prefs = await getDefaultPaymentPreferences(userId);
+  if (prefs.defaultCreditCardId === cardId) {
+    await setDefaultCreditCardId(userId, null);
+  }
 };
 
 // -----------------------------------------------------------------------------
@@ -2228,6 +2536,114 @@ export interface MonthlyBudgetWithProgress extends MonthlyBudget {
   percentage: number;
 }
 
+export const getCreditCardTransactionsForPlanningMonth = async (
+  userId: string,
+  monthKey: string,
+  ccMode: PlanningCreditCardMode = 'invoice_date'
+): Promise<EnrichedCreditCardTransaction[]> => {
+  const normalizedMonth = normalizeMonthKey(monthKey);
+  const referenceMonth = toReferenceMonth(normalizedMonth);
+
+  if (ccMode === 'invoice_date') {
+    const rows = await fetchAllPaginated<{
+      id: string;
+      user_id: string;
+      credit_card_id: string;
+      invoice_id: string;
+      category_id: string | null;
+      amount: number;
+      description: string;
+      notes: string | null;
+      purchase_date: string;
+      is_fixed: boolean;
+      installment_group_id: string | null;
+      installment_number: number;
+      installment_total: number;
+      created_at: string;
+      updated_at: string;
+    }>(
+      (from, to) =>
+        supabase
+          .from('credit_card_transactions')
+          .select(
+            'id, user_id, credit_card_id, invoice_id, category_id, amount, description, notes, purchase_date, is_fixed, installment_group_id, installment_number, installment_total, created_at, updated_at, credit_card_invoices!inner(reference_month)'
+          )
+          .eq('user_id', userId)
+          .eq('credit_card_invoices.reference_month', referenceMonth)
+          .order('id', { ascending: true })
+          .range(from, to),
+      'getCreditCardTransactionsForPlanningMonth.invoice'
+    );
+
+    return rows.map((row) => ({
+      ...row,
+      invoice_reference_month: referenceMonth,
+    }));
+  }
+
+  // No modo purchase_date, compras parceladas mantêm purchase_date da 1ª parcela em todas as linhas;
+  // buscamos a janela máxima de 48 meses e filtramos pelo mês efetivo de cada parcela.
+  const lookbackStart = `${addMonthsToMonthKey(normalizedMonth, -48)}-01`;
+  const { end } = buildMonthBounds(normalizedMonth);
+
+  const [cards, rows] = await Promise.all([
+    getAllCreditCardsByUser(userId),
+    fetchAllPaginated<{
+      id: string;
+      user_id: string;
+      credit_card_id: string;
+      invoice_id: string;
+      category_id: string | null;
+      amount: number;
+      description: string;
+      notes: string | null;
+      purchase_date: string;
+      is_fixed: boolean;
+      installment_group_id: string | null;
+      installment_number: number;
+      installment_total: number;
+      created_at: string;
+      updated_at: string;
+      credit_card_invoices?: { reference_month?: string | null } | Array<{ reference_month?: string | null }> | null;
+    }>(
+      (from, to) =>
+        supabase
+          .from('credit_card_transactions')
+          .select(
+            'id, user_id, credit_card_id, invoice_id, category_id, amount, description, notes, purchase_date, is_fixed, installment_group_id, installment_number, installment_total, created_at, updated_at, credit_card_invoices(reference_month)'
+          )
+          .eq('user_id', userId)
+          .gte('purchase_date', lookbackStart)
+          .lte('purchase_date', end)
+          .order('id', { ascending: true })
+          .range(from, to),
+      'getCreditCardTransactionsForPlanningMonth.purchase'
+    ),
+  ]);
+
+  const cardClosingMap = new Map(cards.map((c) => [c.id, Number(c.closing_day)]));
+
+  return rows
+    .map((row) => {
+      const invJoined = Array.isArray(row.credit_card_invoices)
+        ? row.credit_card_invoices[0]
+        : row.credit_card_invoices;
+      const invoiceRefMonth = invJoined?.reference_month ?? null;
+      const { credit_card_invoices: _ignored, ...cleanRow } = row;
+      return {
+        ...cleanRow,
+        invoice_reference_month: invoiceRefMonth,
+      };
+    })
+    .filter(
+      (row) =>
+        resolveCardTransactionEffectiveMonthKey(
+          row,
+          cardClosingMap.get(row.credit_card_id)
+        ) === normalizedMonth
+    );
+};
+
 export const getMonthlyBudgetsWithProgress = async (
   userId: string,
   monthKey: string,
@@ -2236,7 +2652,7 @@ export const getMonthlyBudgetsWithProgress = async (
   const referenceMonth = toReferenceMonth(monthKey);
   const { start, end } = buildMonthBounds(monthKey);
 
-  const [budgetsRes, categories, txRes, ccItemsRes] = await Promise.all([
+  const [budgetsRes, categories, txRes, ccItems] = await Promise.all([
     supabase
       .from('monthly_budgets')
       .select('*')
@@ -2245,28 +2661,16 @@ export const getMonthlyBudgetsWithProgress = async (
     getAllCategoriesByUser(userId),
     supabase
       .from('transactions')
-      .select('category_id, amount')
+      .select('category_id, amount, installment_total, installment_group_id')
       .eq('user_id', userId)
       .eq('type', 'expense')
       .gte('transaction_date', start)
       .lte('transaction_date', end),
-    ccMode === 'purchase_date'
-      ? supabase
-          .from('credit_card_transactions')
-          .select('category_id, amount')
-          .eq('user_id', userId)
-          .gte('purchase_date', start)
-          .lte('purchase_date', end)
-      : supabase
-          .from('credit_card_transactions')
-          .select('category_id, amount, credit_card_invoices!inner(reference_month)')
-          .eq('user_id', userId)
-          .eq('credit_card_invoices.reference_month', referenceMonth),
+    getCreditCardTransactionsForPlanningMonth(userId, monthKey, ccMode),
   ]);
 
   throwIfSupabaseError(budgetsRes.error, 'getMonthlyBudgetsWithProgress.budgets');
   throwIfSupabaseError(txRes.error, 'getMonthlyBudgetsWithProgress.tx');
-  throwIfSupabaseError(ccItemsRes.error, 'getMonthlyBudgetsWithProgress.cc');
 
   const spentByCategory = new Map<string, number>();
 
@@ -2274,15 +2678,15 @@ export const getMonthlyBudgetsWithProgress = async (
     if (!tx.category_id) continue;
     spentByCategory.set(
       tx.category_id,
-      (spentByCategory.get(tx.category_id) ?? 0) + Number(tx.amount ?? 0)
+      (spentByCategory.get(tx.category_id) ?? 0) + getEffectiveInstallmentAmount(tx)
     );
   }
 
-  for (const cc of ccItemsRes.data ?? []) {
+  for (const cc of ccItems) {
     if (!cc.category_id) continue;
     spentByCategory.set(
       cc.category_id,
-      (spentByCategory.get(cc.category_id) ?? 0) + Number(cc.amount ?? 0)
+      (spentByCategory.get(cc.category_id) ?? 0) + getEffectiveInstallmentAmount(cc)
     );
   }
 
@@ -2513,7 +2917,7 @@ export const getGoalsByUser = async (userId: string): Promise<Goal[]> => {
   throwIfSupabaseError(error, 'getGoalsByUser');
 
   return ((data ?? []) as Goal[]).filter(
-    (g) => !isPlanningSpendingGoalRecord(g)
+    (g) => !isPlanningSpendingGoalRecord(g) && g.icon !== DEFAULT_PAYMENT_PREFS_ICON
   );
 };
 

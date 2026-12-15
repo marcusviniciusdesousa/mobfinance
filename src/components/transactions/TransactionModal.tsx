@@ -25,6 +25,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Clock,
   CreditCard,
   Tag as TagIcon,
   Trash2,
@@ -46,9 +47,14 @@ import {
   getCategoriesByUser,
   getCreditCardHomeSummaryByUser,
   getCreditCardsByUser,
+  getDefaultPaymentPreferences,
+  getMostUsedAccountIdByMonth,
   getMostUsedCategoryIdByMonth,
+  getMostUsedCreditCardIdByMonth,
+  getRecentDescriptionsByType,
   updateCardExpense,
   updateTransaction,
+  type DescriptionSuggestionItem,
 } from '@/services/supabaseRepository';
 import { useAppTheme } from '@/theme/ThemeProvider';
 import type {
@@ -98,6 +104,14 @@ function formatDateForLabel(value: string): string {
   return new Date(year, month - 1, day).toLocaleDateString('pt-BR');
 }
 
+function normalizeSearchText(value: string): string {
+  return value
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('pt-BR');
+}
+
 function getPaymentStatusLabel(type: TransactionModalMode, isPaid: boolean): string {
   if (type === 'income') {
     return isPaid ? 'Recebida' : 'Não recebida';
@@ -144,6 +158,11 @@ export function TransactionModal({
   const [cards, setCards] = useState<CreditCardRecord[]>([]);
   const [cardsError, setCardsError] = useState<string | null>(null);
   const [cardLimits, setCardLimits] = useState<Record<string, number>>({});
+  const [resolvedDefaultAccountId, setResolvedDefaultAccountId] = useState<string | null>(null);
+  const [resolvedDefaultCardId, setResolvedDefaultCardId] = useState<string | null>(null);
+  const [descriptionSuggestions, setDescriptionSuggestions] = useState<DescriptionSuggestionItem[]>(
+    []
+  );
   const [isLoadingData, setIsLoadingData] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -157,27 +176,53 @@ export function TransactionModal({
     if (!visible) return undefined;
     let cancelled = false;
     setIsLoadingData(true);
+    const currentMonth = getLocalDate().slice(0, 7);
+
     (async () => {
-      const [accountsRes, cardsRes, summariesRes] = await Promise.allSettled([
+      const [
+        accountsRes,
+        cardsRes,
+        summariesRes,
+        prefsRes,
+        mostUsedAccRes,
+        mostUsedCardRes,
+        descriptionsRes,
+      ] = await Promise.allSettled([
         getAccountsByUser(userId),
         getCreditCardsByUser(userId),
         getCreditCardHomeSummaryByUser(userId),
+        !isEditing
+          ? getDefaultPaymentPreferences(userId)
+          : Promise.resolve({ defaultAccountId: null, defaultCreditCardId: null }),
+        !isEditing && currentType !== 'card_expense' && !initialAccountId
+          ? getMostUsedAccountIdByMonth(userId, currentType, currentMonth)
+          : Promise.resolve(null),
+        !isEditing && currentType === 'card_expense' && !initialCardId
+          ? getMostUsedCreditCardIdByMonth(userId, currentMonth)
+          : Promise.resolve(null),
+        getRecentDescriptionsByType(userId, currentType),
       ]);
+
       if (cancelled) return;
+
+      const loadedAccounts = accountsRes.status === 'fulfilled' ? accountsRes.value : [];
       if (accountsRes.status === 'fulfilled') {
-        setAccounts(accountsRes.value);
+        setAccounts(loadedAccounts);
         setAccountsError(null);
       } else {
         setAccounts([]);
         setAccountsError('Não foi possível carregar as contas.');
       }
+
+      const loadedCards = cardsRes.status === 'fulfilled' ? cardsRes.value : [];
       if (cardsRes.status === 'fulfilled') {
-        setCards(cardsRes.value);
+        setCards(loadedCards);
         setCardsError(null);
       } else {
         setCards([]);
         setCardsError('Não foi possível carregar os cartões.');
       }
+
       if (summariesRes.status === 'fulfilled') {
         const limits: Record<string, number> = {};
         for (const item of summariesRes.value) limits[item.card.id] = item.availableLimit;
@@ -185,13 +230,56 @@ export function TransactionModal({
       } else {
         setCardLimits({});
       }
+
+      const prefs =
+        prefsRes.status === 'fulfilled'
+          ? prefsRes.value
+          : { defaultAccountId: null, defaultCreditCardId: null };
+      const mostUsedAcc = mostUsedAccRes.status === 'fulfilled' ? mostUsedAccRes.value : null;
+      const mostUsedCard = mostUsedCardRes.status === 'fulfilled' ? mostUsedCardRes.value : null;
+
+      const activeAccountsList = loadedAccounts.filter((a) => !a.is_archived);
+      const activeCardsList = loadedCards.filter((c) => !c.is_archived);
+
+      // Prioridade de Conta: 1) initialAccountId -> 2) Conta Padrão -> 3) Mais usada no mês -> 4) 1ª ativa
+      const preferredAccountId =
+        initialAccountId ??
+        (prefs.defaultAccountId &&
+        activeAccountsList.some((a) => a.id === prefs.defaultAccountId)
+          ? prefs.defaultAccountId
+          : null) ??
+        (mostUsedAcc && activeAccountsList.some((a) => a.id === mostUsedAcc)
+          ? mostUsedAcc
+          : null) ??
+        activeAccountsList[0]?.id ??
+        null;
+
+      // Prioridade de Cartão: 1) initialCardId -> 2) Cartão Padrão -> 3) Mais usado no mês -> 4) 1º ativo
+      const preferredCardId =
+        initialCardId ??
+        (prefs.defaultCreditCardId &&
+        activeCardsList.some((c) => c.id === prefs.defaultCreditCardId)
+          ? prefs.defaultCreditCardId
+          : null) ??
+        (mostUsedCard && activeCardsList.some((c) => c.id === mostUsedCard)
+          ? mostUsedCard
+          : null) ??
+        activeCardsList[0]?.id ??
+        null;
+
+      setResolvedDefaultAccountId(preferredAccountId);
+      setResolvedDefaultCardId(preferredCardId);
+      setDescriptionSuggestions(
+        descriptionsRes.status === 'fulfilled' ? descriptionsRes.value : []
+      );
       setIsLoadingData(false);
     })();
+
     return () => {
       cancelled = true;
       setIsLoadingData(true);
     };
-  }, [userId, visible]);
+  }, [currentType, initialAccountId, initialCardId, isEditing, userId, visible]);
 
   useEffect(() => {
     if (!visible) return;
@@ -228,11 +316,12 @@ export function TransactionModal({
 
   return (
     <TransactionForm
-      key={`${userId}-${cardTransaction?.id ?? transaction?.id ?? `new-${currentType}-${initialAccountId ?? 'default'}`}`}
+      key={`${userId}-${cardTransaction?.id ?? transaction?.id ?? `new-${currentType}-${resolvedDefaultAccountId ?? 'none'}-${resolvedDefaultCardId ?? 'none'}`}`}
       userId={userId}
       type={currentType}
-      initialAccountId={initialAccountId}
-      initialCardId={initialCardId}
+      defaultAccountId={resolvedDefaultAccountId}
+      defaultCardId={resolvedDefaultCardId}
+      descriptionSuggestions={descriptionSuggestions}
       transaction={transaction ?? null}
       cardTransaction={cardTransaction ?? null}
       isEditing={isEditing}
@@ -253,8 +342,9 @@ export function TransactionModal({
 function TransactionForm({
   userId,
   type,
-  initialAccountId,
-  initialCardId,
+  defaultAccountId,
+  defaultCardId,
+  descriptionSuggestions,
   transaction,
   cardTransaction,
   isEditing,
@@ -271,8 +361,9 @@ function TransactionForm({
 }: {
   userId: string;
   type: TransactionModalMode;
-  initialAccountId: string | null;
-  initialCardId: string | null;
+  defaultAccountId: string | null;
+  defaultCardId: string | null;
+  descriptionSuggestions: DescriptionSuggestionItem[];
   transaction: Transaction | null;
   cardTransaction: CreditCardTransaction | null;
   isEditing: boolean;
@@ -309,11 +400,14 @@ function TransactionForm({
   const [description, setDescription] = useState(
     cardTransaction?.description ?? transaction?.description ?? ''
   );
+  const [isDescriptionFocused, setIsDescriptionFocused] = useState(false);
+  const [suppressSuggestions, setSuppressSuggestions] = useState(false);
+
   const [accountId, setAccountId] = useState(
-    transaction?.account_id ?? initialAccountId ?? activeAccounts[0]?.id ?? ''
+    transaction?.account_id ?? defaultAccountId ?? activeAccounts[0]?.id ?? ''
   );
   const [cardId, setCardId] = useState(
-    cardTransaction?.credit_card_id ?? initialCardId ?? activeCards[0]?.id ?? ''
+    cardTransaction?.credit_card_id ?? defaultCardId ?? activeCards[0]?.id ?? ''
   );
   const [destinationAccountId, setDestinationAccountId] = useState(
     transaction?.destination_account_id ?? ''
@@ -427,6 +521,58 @@ function TransactionForm({
       ? Math.abs(Number(cardTransaction.amount))
       : 0;
   const availableCardLimit = (cardLimits[selectedCardId] ?? 0) + editingCardAmount;
+
+  // Sugestões de descrição baseadas no mesmo tipo de lançamento,
+  // ocultas quando o campo está vazio ou quando contém apenas o nome da categoria.
+  const filteredDescriptionSuggestions = useMemo(() => {
+    if (!isDescriptionFocused || suppressSuggestions) return [];
+
+    const trimmed = description.trim();
+    if (!trimmed) return [];
+
+    const normalizedQuery = normalizeSearchText(trimmed);
+    if (!normalizedQuery) return [];
+
+    const categoryNames = new Set<string>();
+    for (const cat of categories) {
+      const normCat = normalizeSearchText(cat.name);
+      if (normCat) categoryNames.add(normCat);
+    }
+    if (selectedCategory?.name) {
+      const normSelected = normalizeSearchText(selectedCategory.name);
+      if (normSelected) categoryNames.add(normSelected);
+    }
+
+    // Se o texto digitado for apenas o nome da categoria (que é usada como fallback automático), não sugere nada.
+    if (categoryNames.has(normalizedQuery)) {
+      return [];
+    }
+
+    const startsWithMatches: DescriptionSuggestionItem[] = [];
+    const containsMatches: DescriptionSuggestionItem[] = [];
+
+    for (const item of descriptionSuggestions) {
+      const normalizedItem = normalizeSearchText(item.description);
+      if (!normalizedItem || normalizedItem === normalizedQuery) continue;
+      if (categoryNames.has(normalizedItem)) continue;
+
+      if (normalizedItem.startsWith(normalizedQuery)) {
+        startsWithMatches.push(item);
+      } else if (normalizedItem.includes(normalizedQuery)) {
+        containsMatches.push(item);
+      }
+    }
+
+    return [...startsWithMatches, ...containsMatches].slice(0, 5);
+  }, [
+    categories,
+    description,
+    descriptionSuggestions,
+    isDescriptionFocused,
+    selectedCategory?.name,
+    suppressSuggestions,
+  ]);
+
   const calendarCells = useMemo<(number | null)[]>(() => {
     const year = calendarMonth.getFullYear();
     const month = calendarMonth.getMonth();
@@ -732,6 +878,7 @@ function TransactionForm({
                 onChangeValue={(value) =>
                   setAmount(numberToCurrencyMaskBRL(value).replace(/^R\$\s*/, ''))
                 }
+                transactionType={type}
                 autoOpen={!isEditing}
                 className="mx-auto min-w-[180px] items-center px-4 py-1"
                 labelClassName="text-xs font-semibold uppercase tracking-wider text-white/80"
@@ -912,24 +1059,84 @@ function TransactionForm({
               <Text className="mb-2 text-base font-bold text-slate-900 dark:text-slate-100">
                 Descrição
               </Text>
-              <TextInput
-                value={description}
-                onChangeText={setDescription}
-                placeholder={
-                  selectedCategory?.name ??
-                  (type === 'income' ? 'Receita' : type === 'expense' ? 'Despesa' : 'Transferência')
-                }
-                placeholderTextColor={colors.textMuted}
-                accessibilityLabel="Descrição do lançamento"
-                returnKeyType="done"
-                style={{
-                  borderColor: colors.border,
-                  backgroundColor: colors.card,
-                  color: colors.text,
-                }}
-                className="mb-4 min-h-[56px] rounded-2xl border px-4 text-base font-semibold"
-                maxLength={120}
-              />
+              <View className="mb-4">
+                <TextInput
+                  value={description}
+                  onChangeText={(text) => {
+                    setDescription(text);
+                    setSuppressSuggestions(false);
+                  }}
+                  onFocus={() => {
+                    setIsDescriptionFocused(true);
+                    setSuppressSuggestions(false);
+                  }}
+                  onBlur={() => {
+                    setTimeout(() => setIsDescriptionFocused(false), 160);
+                  }}
+                  placeholder={
+                    selectedCategory?.name ??
+                    (type === 'income' ? 'Receita' : type === 'expense' ? 'Despesa' : 'Transferência')
+                  }
+                  placeholderTextColor={colors.textMuted}
+                  accessibilityLabel="Descrição do lançamento"
+                  returnKeyType="done"
+                  style={{
+                    borderColor:
+                      filteredDescriptionSuggestions.length > 0 ? typeColor : colors.border,
+                    backgroundColor: colors.card,
+                    color: colors.text,
+                  }}
+                  className="min-h-[56px] rounded-2xl border px-4 text-base font-semibold"
+                  maxLength={120}
+                />
+
+                {filteredDescriptionSuggestions.length > 0 ? (
+                  <Animated.View
+                    entering={FadeIn.duration(140)}
+                    className="mt-1.5 overflow-hidden rounded-2xl border"
+                    style={{
+                      borderColor: colors.border,
+                      backgroundColor: colors.card,
+                    }}
+                  >
+                    {filteredDescriptionSuggestions.map((suggestion, idx) => (
+                      <Pressable
+                        key={`${suggestion.description}-${idx}`}
+                        onPress={() => {
+                          triggerSelectionHaptic();
+                          setDescription(suggestion.description);
+                          setSuppressSuggestions(true);
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Usar descrição ${suggestion.description}`}
+                        className="min-h-[48px] flex-row items-center px-4 py-2.5 active:opacity-70"
+                        style={
+                          idx < filteredDescriptionSuggestions.length - 1
+                            ? { borderBottomWidth: 1, borderBottomColor: colors.border }
+                            : undefined
+                        }
+                      >
+                        <Clock size={15} color={typeColor} />
+                        <Text
+                          className="ml-2.5 flex-1 text-sm font-semibold"
+                          style={{ color: colors.text }}
+                          numberOfLines={1}
+                        >
+                          {suggestion.description}
+                        </Text>
+                        {suggestion.count > 1 ? (
+                          <Text
+                            className="ml-2 text-xs font-medium"
+                            style={{ color: colors.textMuted }}
+                          >
+                            {suggestion.count}x
+                          </Text>
+                        ) : null}
+                      </Pressable>
+                    ))}
+                  </Animated.View>
+                ) : null}
+              </View>
 
               {type !== 'transfer' ? (
                 <>

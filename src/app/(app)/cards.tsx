@@ -8,6 +8,7 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -26,6 +27,7 @@ import {
   Plus,
   Receipt,
   ShoppingBag,
+  Star,
   Trash2,
   Undo2,
   X,
@@ -44,7 +46,9 @@ import {
   getAccountsByUser,
   getCreditCardInvoicesAndItems,
   getCreditCardsByUser,
+  getDefaultPaymentPreferences,
   payCreditCardInvoice,
+  setDefaultCreditCardId,
   updateCreditCard,
   type CreditCardInvoiceWithItems,
   type EnrichedCreditCardTransaction,
@@ -62,6 +66,7 @@ type CardForm = {
   dueDay: string;
   color: string;
   defaultAccountId: string | null;
+  isDefaultCard: boolean;
 };
 
 // -----------------------------------------------------------------------------
@@ -86,7 +91,6 @@ const todayISO = () => {
   return `${year}-${month}-${day}`;
 };
 
-/** Valida formato AAAA-MM-DD e existência real no calendário (ex.: rejeita 2026-02-31). */
 const isValidISODate = (value: string): boolean => {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
   if (!match) return false;
@@ -105,7 +109,6 @@ const isValidISODate = (value: string): boolean => {
 const formatCurrency = (value: number) =>
   Number(value || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
-/** Número -> "1.234,56" (sem símbolo), usado como máscara do input. */
 const formatCurrencyMask = (value: number) =>
   Number(value || 0).toLocaleString('pt-BR', {
     minimumFractionDigits: 2,
@@ -137,23 +140,23 @@ const invoiceStatus = (invoice: Invoice, primary: string) => {
   return { label: 'Aberta', color: primary, background: `${primary}20` };
 };
 
-const initialCardForm = (accountId: string | null = null): CardForm => ({
+const initialCardForm = (
+  accountId: string | null = null,
+  isDefaultCard: boolean = false
+): CardForm => ({
   name: '',
   creditLimit: 0,
   closingDay: '10',
   dueDay: '17',
   color: ENTITY_COLOR_PALETTE[0],
   defaultAccountId: accountId,
+  isDefaultCard,
 });
 
 // -----------------------------------------------------------------------------
 // Componentes auxiliares
 // -----------------------------------------------------------------------------
 
-/**
- * Input monetário com máscara BRL: cada dígito digitado entra pela direita (centavos),
- * então a vírgula nunca é apagada. O valor trafega como número (reais).
- */
 function CurrencyInput({
   value,
   onChange,
@@ -242,6 +245,8 @@ export default function CardsScreen() {
 
   const [cards, setCards] = useState<CardView[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [defaultCardId, setDefaultCardIdState] = useState<string | null>(null);
+  const [togglingDefaultCard, setTogglingDefaultCard] = useState(false);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [selectedMonth, setSelectedMonth] = useState(currentMonthKey());
   const [loading, setLoading] = useState(true);
@@ -272,15 +277,17 @@ export default function CardsScreen() {
     if (!user?.id) {
       setCards([]);
       setAccounts([]);
+      setDefaultCardIdState(null);
       setLoading(false);
       setRefreshing(false);
       return;
     }
 
     try {
-      const [loadedCards, loadedAccounts] = await Promise.all([
+      const [loadedCards, loadedAccounts, prefs] = await Promise.all([
         getCreditCardsByUser(user.id),
         getAccountsByUser(user.id),
+        getDefaultPaymentPreferences(user.id),
       ]);
       const detailedCards: CardView[] = await Promise.all(
         loadedCards.map(async (card) => {
@@ -294,8 +301,15 @@ export default function CardsScreen() {
 
       setCards(detailedCards);
       setAccounts(loadedAccounts);
+      setDefaultCardIdState(prefs.defaultCreditCardId);
       setSelectedCardId((previous) => {
         if (previous && detailedCards.some((card) => card.id === previous)) return previous;
+        if (
+          prefs.defaultCreditCardId &&
+          detailedCards.some((card) => card.id === prefs.defaultCreditCardId)
+        ) {
+          return prefs.defaultCreditCardId;
+        }
         return detailedCards[0]?.id ?? null;
       });
     } catch (error) {
@@ -324,7 +338,6 @@ export default function CardsScreen() {
     void loadData();
   }, [loadData]);
 
-  // Deep link vindo da Home / Contas: seleciona o cartão (e, opcionalmente, a fatura pendente).
   useEffect(() => {
     if (!requestedCardId || cards.length === 0) return;
     const key = `${requestedCardId}|${openInvoices}`;
@@ -396,11 +409,37 @@ export default function CardsScreen() {
     };
   }, [selectedCard]);
 
+  // --------------------------- Cartão padrão ----------------------------------
+
+  const handleToggleDefaultCard = async (cardId: string, makeDefault: boolean) => {
+    if (!user?.id || togglingDefaultCard) return;
+    setTogglingDefaultCard(true);
+    try {
+      const updated = await setDefaultCreditCardId(user.id, makeDefault ? cardId : null);
+      setDefaultCardIdState(updated.defaultCreditCardId);
+      showToast({
+        type: 'success',
+        title: makeDefault ? 'Cartão padrão definido' : 'Cartão padrão removido',
+        message: makeDefault
+          ? 'Ele virá pré-selecionado ao lançar despesas no cartão pelo +.'
+          : 'Os lançamentos usarão o cartão mais utilizado no mês.',
+      });
+    } catch (error) {
+      showToast({
+        type: 'error',
+        title: 'Erro ao definir cartão padrão',
+        message: error instanceof Error ? error.message : 'Tente novamente.',
+      });
+    } finally {
+      setTogglingDefaultCard(false);
+    }
+  };
+
   // --------------------------- Cartão (criar/editar/excluir) -------------------
 
   const openCreateCard = () => {
     setEditingCard(null);
-    setCardForm(initialCardForm(accounts[0]?.id ?? null));
+    setCardForm(initialCardForm(accounts[0]?.id ?? null, cards.length === 0));
     setCardModalVisible(true);
   };
 
@@ -413,6 +452,7 @@ export default function CardsScreen() {
       dueDay: String(card.due_day),
       color: card.color || ENTITY_COLOR_PALETTE[0],
       defaultAccountId: card.account_id ?? null,
+      isDefaultCard: card.id === defaultCardId,
     });
     setCardModalVisible(true);
   };
@@ -443,9 +483,17 @@ export default function CardsScreen() {
       };
       if (editingCard) {
         await updateCreditCard({ id: editingCard.id, userId: user.id, ...input });
+        if (cardForm.isDefaultCard && defaultCardId !== editingCard.id) {
+          await setDefaultCreditCardId(user.id, editingCard.id);
+        } else if (!cardForm.isDefaultCard && defaultCardId === editingCard.id) {
+          await setDefaultCreditCardId(user.id, null);
+        }
       } else {
         const created = await createCreditCard({ userId: user.id, ...input });
         setSelectedCardId(created.id);
+        if (cardForm.isDefaultCard) {
+          await setDefaultCreditCardId(user.id, created.id);
+        }
       }
       setCardModalVisible(false);
       await loadData();
@@ -698,6 +746,7 @@ export default function CardsScreen() {
     styles.input,
     { color: colors.text, backgroundColor: colors.background, borderColor: colors.border },
   ];
+  const isSelectedCardDefault = Boolean(selectedCard && selectedCard.id === defaultCardId);
 
   if (loading) {
     return (
@@ -760,6 +809,7 @@ export default function CardsScreen() {
             >
               {cards.map((card) => {
                 const selected = card.id === selectedCard?.id;
+                const isDefault = card.id === defaultCardId;
                 return (
                   <TouchableOpacity
                     key={card.id}
@@ -797,6 +847,12 @@ export default function CardsScreen() {
                         </TouchableOpacity>
                       </View>
                     </View>
+                    {isDefault ? (
+                      <View style={styles.defaultCardPill}>
+                        <Star size={12} color="#FFFFFF" fill="#FFFFFF" />
+                        <Text style={styles.defaultCardPillText}>Cartão padrão</Text>
+                      </View>
+                    ) : null}
                     <View style={styles.cardBottom}>
                       <View>
                         <Text style={styles.cardLabel}>Limite total</Text>
@@ -844,6 +900,37 @@ export default function CardsScreen() {
                           cardMetrics.percent > 85 ? '#EF4444' : selectedCard.color || colors.primary,
                       },
                     ]}
+                  />
+                </View>
+
+                <View
+                  style={[
+                    styles.defaultToggleRow,
+                    { borderTopColor: colors.border },
+                  ]}
+                >
+                  <View style={{ flex: 1, paddingRight: 12 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Star
+                        size={15}
+                        color={isSelectedCardDefault ? colors.primary : colors.textMuted}
+                        fill={isSelectedCardDefault ? colors.primary : 'transparent'}
+                      />
+                      <Text style={{ color: colors.text, fontSize: 14, fontWeight: '700' }}>
+                        Cartão padrão para lançamentos
+                      </Text>
+                    </View>
+                    <Text style={{ color: colors.textMuted, fontSize: 12, marginTop: 2 }}>
+                      Pré-selecionado ao lançar despesas no cartão pelo +
+                    </Text>
+                  </View>
+                  <Switch
+                    value={isSelectedCardDefault}
+                    disabled={togglingDefaultCard}
+                    onValueChange={(val) => void handleToggleDefaultCard(selectedCard.id, val)}
+                    trackColor={{ false: colors.border, true: colors.primary }}
+                    thumbColor="#FFFFFF"
+                    accessibilityLabel="Definir como cartão padrão"
                   />
                 </View>
               </View>
@@ -1150,6 +1237,30 @@ export default function CardsScreen() {
             );
           })}
         </View>
+        <View
+          style={[
+            styles.modalDefaultRow,
+            { backgroundColor: colors.background, borderColor: colors.border },
+          ]}
+        >
+          <View style={{ flex: 1, paddingRight: 12 }}>
+            <Text style={{ color: colors.text, fontSize: 15, fontWeight: '700' }}>
+              Cartão padrão para lançamentos
+            </Text>
+            <Text style={{ color: colors.textMuted, fontSize: 12, marginTop: 2 }}>
+              Vem pré-selecionado ao lançar despesas no cartão pelo +
+            </Text>
+          </View>
+          <Switch
+            value={cardForm.isDefaultCard}
+            onValueChange={(isDefaultCard) =>
+              setCardForm((form) => ({ ...form, isDefaultCard }))
+            }
+            trackColor={{ false: colors.border, true: colors.primary }}
+            thumbColor="#FFFFFF"
+            accessibilityLabel="Definir como cartão padrão"
+          />
+        </View>
         <TouchableOpacity
           onPress={saveCard}
           disabled={savingCard}
@@ -1328,6 +1439,17 @@ const styles = StyleSheet.create({
   cardTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   cardNameRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 },
   cardName: { color: '#FFFFFF', fontSize: 17, fontWeight: '700', flex: 1 },
+  defaultCardPill: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(255,255,255,0.22)',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  defaultCardPillText: { color: '#FFFFFF', fontSize: 11, fontWeight: '800' },
   actionsRow: { flexDirection: 'row', alignItems: 'center', gap: 14, marginLeft: 8 },
   cardBottom: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' },
   cardLabel: { color: 'rgba(255,255,255,0.88)', fontSize: 13, marginTop: 3 },
@@ -1338,6 +1460,14 @@ const styles = StyleSheet.create({
   metric: { fontSize: 18, fontWeight: '800', marginTop: 3 },
   progressTrack: { height: 9, borderRadius: 5, overflow: 'hidden', marginTop: 12 },
   progressFill: { height: '100%', borderRadius: 5 },
+  defaultToggleRow: {
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
   monthsRow: { paddingHorizontal: 20, paddingVertical: 14, gap: 8 },
   monthChip: { paddingHorizontal: 16, paddingVertical: 10, borderRadius: 22, borderWidth: 1 },
   invoiceAmount: { fontSize: 28, fontWeight: '800', marginTop: 4 },
@@ -1389,6 +1519,16 @@ const styles = StyleSheet.create({
   accountChip: { paddingHorizontal: 14, paddingVertical: 10, borderRadius: 13, borderWidth: 1 },
   colorsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 6 },
   colorDot: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center' },
+  modalDefaultRow: {
+    marginTop: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
   submitButton: {
     marginTop: 22,
     marginBottom: 10,
